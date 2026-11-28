@@ -1,0 +1,19 @@
+default_job = "check"
+watch = ["Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml"]
+
+[jobs.check]
+command = ["cargo", "check", "-p", "verkstad", "--locked"]
+
+[jobs.clippy]
+command = ["cargo", "clippy", "-p", "verkstad", "--all-targets", "--locked", "--", "-D", "warnings"]
+
+[jobs.test]
+command = ["cargo", "test", "-p", "verkstad", "--locked"]
+need_stdout = true
+
+[jobs.run]
+command = ["cargo", "run", "-p", "verkstad", "--locked"]
+need_stdout = true
+
+[keybindings]
+c = "job:clippy"

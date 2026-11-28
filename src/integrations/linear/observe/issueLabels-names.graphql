@@ -1,0 +1,3 @@
+query VerkstadFilterIssueLabels($filter: IssueLabelFilter!) {
+  matches: issueLabels(filter: $filter, first: 2) { nodes { id } }
+}

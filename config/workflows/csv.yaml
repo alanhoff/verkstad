@@ -1,0 +1,7 @@
+id: csv-delivery
+source:
+  type: csv
+  config:
+    path: ./work.csv
+    poll_seconds: 30
+orchestrator: delivery-agent

@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RoleFile",
+  "type": "object",
+  "properties": {
+    "mcp_servers": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/McpServer"
+      }
+    },
+    "roles": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Role"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "roles"
+  ],
+  "$defs": {
+    "McpServer": {
+      "type": "object",
+      "properties": {
+        "bearer_token_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ]
+    },
+    "Role": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "instructions_file": {
+          "type": "string"
+        },
+        "mcp_servers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "profile": {
+          "type": "string"
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "profile",
+        "instructions_file",
+        "skills"
+      ]
+    }
+  }
+}

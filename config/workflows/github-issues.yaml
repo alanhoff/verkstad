@@ -1,0 +1,12 @@
+id: github-issues-delivery
+source:
+  type: github_issues
+  config:
+    repository: example/repository
+    token_env: GITHUB_TOKEN
+    poll_seconds: 30
+    statuses: {working: "verkstad:working", blocked: "verkstad:blocked", scheduled: "verkstad:scheduled"}
+  filter:
+    all:
+      - {field: label, op: eq, value: agent-ready}
+orchestrator: delivery-agent

@@ -1,0 +1,9 @@
+query VerkstadInitTeam($id: String!, $after: String) {
+  team(id: $id) {
+    key
+    states(first: 100, after: $after) {
+      nodes { id name type }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}

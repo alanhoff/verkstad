@@ -1,0 +1,72 @@
+storage:
+  database: ./var/verkstad.sqlite3
+  workspace_root: ./var/workspaces
+  retain_workspaces: true
+
+runtime:
+  docker_host: unix:///var/run/docker.sock
+  max_active_issues: 3
+  scheduler_tick_seconds: 2
+  shutdown_grace_seconds: 30
+  default_job_timeout_seconds: null
+  timezone: America/Sao_Paulo
+
+github:
+  token_env: GITHUB_TOKEN
+
+profiles:
+  codex:
+    provider: codex
+    image: local/verkstad-codex:tested
+    executable: codex
+    auth:
+      kind: env
+      env:
+        CODEX_API_KEY: {from_env: OPENAI_API_KEY}
+    model: null
+    reasoning: null
+    unattended_mode: container_full_access
+    job_timeout_seconds: null
+    environment: {}
+    resources:
+      memory_mb: 4096
+      cpus: 2
+  claude:
+    provider: claude
+    image: local/verkstad-claude:tested
+    executable: claude
+    auth:
+      kind: env
+      env:
+        ANTHROPIC_API_KEY: {from_env: ANTHROPIC_API_KEY}
+    model: null
+    reasoning: null
+    unattended_mode: container_full_access
+    job_timeout_seconds: null
+    environment: {}
+    resources:
+      memory_mb: 4096
+      cpus: 2
+
+roles_files:
+  - ./agents/core.yaml
+
+workflows:
+  - ./workflows/linear.yaml
+
+workspace_templates:
+  agents_md: ./templates/AGENTS.md
+  skills_directory: ./templates/skills
+
+repository_hints: []
+
+transport:
+  connect_timeout_seconds: 15
+  request_timeout_seconds: 60
+  backoff_initial_seconds: 2
+  backoff_max_seconds: 300
+
+gateway:
+  listen: 127.0.0.1:7411
+  container_url: http://host.docker.internal:7411
+  operator_token_env: VERKSTAD_MCP_TOKEN

@@ -1,0 +1,986 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Workflow",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "orchestrator": {
+      "type": "string"
+    },
+    "source": {
+      "$ref": "#/$defs/WorkflowSource"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "source",
+    "orchestrator"
+  ],
+  "$defs": {
+    "Csv": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "poll_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "poll_seconds"
+      ]
+    },
+    "Field": {
+      "type": "string",
+      "enum": [
+        "team_id",
+        "team_key",
+        "project_id",
+        "project_name",
+        "status_id",
+        "status_name",
+        "status_type",
+        "label_name",
+        "tag",
+        "label_id",
+        "assignee_id",
+        "priority",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "Filter": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "all": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Filter"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "all"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "any": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Filter"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "any"
+          ]
+        },
+        {
+          "$ref": "#/$defs/Predicate"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Filter2": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "all": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Filter2"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "all"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "any": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Filter2"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "any"
+          ]
+        },
+        {
+          "$ref": "#/$defs/Predicate2"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Filter3": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "all": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Filter3"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "all"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "any": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Filter3"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "any"
+          ]
+        },
+        {
+          "$ref": "#/$defs/Predicate3"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Filter4": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "all": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Filter4"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "all"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "any": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Filter4"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "any"
+          ]
+        },
+        {
+          "$ref": "#/$defs/Predicate4"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Github": {
+      "type": "object",
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "default": "https://api.github.com"
+        },
+        "poll_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reply_needle": {
+          "type": "string",
+          "default": "ANSWER:"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "statuses": {
+          "$ref": "#/$defs/Labels"
+        },
+        "token_env": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "token_env",
+        "poll_seconds",
+        "statuses"
+      ]
+    },
+    "IssueField": {
+      "type": "string",
+      "enum": [
+        "label",
+        "assignee",
+        "author",
+        "milestone",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "Labels": {
+      "type": "object",
+      "properties": {
+        "blocked": {
+          "type": "string"
+        },
+        "scheduled": {
+          "type": "string"
+        },
+        "working": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "working",
+        "blocked",
+        "scheduled"
+      ]
+    },
+    "Linear": {
+      "type": "object",
+      "properties": {
+        "auth": {
+          "$ref": "#/$defs/LinearAuth"
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "page_size": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "poll_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reconciliation_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "teams": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Team"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "endpoint",
+        "auth",
+        "poll_seconds",
+        "reconciliation_seconds",
+        "page_size",
+        "teams"
+      ]
+    },
+    "LinearAuth": {
+      "type": "object",
+      "properties": {
+        "env": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/LinearAuthKind"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "env"
+      ]
+    },
+    "LinearAuthKind": {
+      "type": "string",
+      "enum": [
+        "api_key",
+        "oauth"
+      ]
+    },
+    "Operand": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "PrField": {
+      "type": "string",
+      "enum": [
+        "base",
+        "head",
+        "draft"
+      ]
+    },
+    "Predicate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/IssueField"
+            },
+            "op": {
+              "type": "string",
+              "const": "eq"
+            },
+            "value": {
+              "$ref": "#/$defs/Operand"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/IssueField"
+            },
+            "op": {
+              "type": "string",
+              "const": "in"
+            },
+            "values": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Operand"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "values"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/IssueField"
+            },
+            "op": {
+              "type": "string",
+              "const": "gte"
+            },
+            "value": {
+              "$ref": "#/$defs/Operand"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/IssueField"
+            },
+            "op": {
+              "type": "string",
+              "const": "lte"
+            },
+            "value": {
+              "$ref": "#/$defs/Operand"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/IssueField"
+            },
+            "op": {
+              "type": "string",
+              "const": "is_null"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        }
+      ]
+    },
+    "Predicate2": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/PullField"
+            },
+            "op": {
+              "type": "string",
+              "const": "eq"
+            },
+            "value": {
+              "$ref": "#/$defs/Operand"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/PullField"
+            },
+            "op": {
+              "type": "string",
+              "const": "in"
+            },
+            "values": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Operand"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "values"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/PullField"
+            },
+            "op": {
+              "type": "string",
+              "const": "gte"
+            },
+            "value": {
+              "$ref": "#/$defs/Operand"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/PullField"
+            },
+            "op": {
+              "type": "string",
+              "const": "lte"
+            },
+            "value": {
+              "$ref": "#/$defs/Operand"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/PullField"
+            },
+            "op": {
+              "type": "string",
+              "const": "is_null"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        }
+      ]
+    },
+    "Predicate3": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "const": "eq"
+            },
+            "value": {
+              "$ref": "#/$defs/Operand"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "const": "in"
+            },
+            "values": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Operand"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "values"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "const": "gte"
+            },
+            "value": {
+              "$ref": "#/$defs/Operand"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "const": "lte"
+            },
+            "value": {
+              "$ref": "#/$defs/Operand"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "const": "is_null"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        }
+      ]
+    },
+    "Predicate4": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/Field"
+            },
+            "op": {
+              "type": "string",
+              "const": "eq"
+            },
+            "value": {
+              "$ref": "#/$defs/Operand"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/Field"
+            },
+            "op": {
+              "type": "string",
+              "const": "in"
+            },
+            "values": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Operand"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "values"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/Field"
+            },
+            "op": {
+              "type": "string",
+              "const": "gte"
+            },
+            "value": {
+              "$ref": "#/$defs/Operand"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/Field"
+            },
+            "op": {
+              "type": "string",
+              "const": "lte"
+            },
+            "value": {
+              "$ref": "#/$defs/Operand"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "$ref": "#/$defs/Field"
+            },
+            "op": {
+              "type": "string",
+              "const": "is_null"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "field",
+            "value"
+          ]
+        }
+      ]
+    },
+    "PullField": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/IssueField"
+        },
+        {
+          "$ref": "#/$defs/PrField"
+        }
+      ]
+    },
+    "Statuses": {
+      "type": "object",
+      "properties": {
+        "blocked": {
+          "type": "string"
+        },
+        "done": {
+          "type": "string"
+        },
+        "scheduled": {
+          "type": "string"
+        },
+        "working": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "working",
+        "blocked",
+        "scheduled",
+        "done"
+      ]
+    },
+    "Team": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "statuses": {
+          "$ref": "#/$defs/Statuses"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "statuses"
+      ]
+    },
+    "WorkflowSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "config": {
+              "$ref": "#/$defs/Github"
+            },
+            "filter": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Filter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "github_issues"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "config": {
+              "$ref": "#/$defs/Github"
+            },
+            "filter": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Filter2"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "github_prs"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "config": {
+              "$ref": "#/$defs/Csv"
+            },
+            "filter": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Filter3"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "csv"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "config": {
+              "$ref": "#/$defs/Linear"
+            },
+            "filter": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Filter4"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "linear"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    }
+  }
+}

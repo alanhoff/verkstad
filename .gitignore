@@ -1,0 +1,9 @@
+/target/
+/.bacon-locations
+.env
+.env.*
+!.env.example
+/var/
+/.verkstad/
+/verkstad.local.yaml
+/.codex-attachments/

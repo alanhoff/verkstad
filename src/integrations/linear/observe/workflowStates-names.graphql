@@ -1,0 +1,3 @@
+query VerkstadFilterWorkflowStates($filter: WorkflowStateFilter!) {
+  matches: workflowStates(filter: $filter, first: 2) { nodes { id } }
+}

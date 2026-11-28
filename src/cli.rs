@@ -1,0 +1,321 @@
+use crate::config::{Environment, LoadedConfig, SourceType};
+use crate::{config, integrations, store::Store};
+use anyhow::{Result, anyhow};
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "verkstad",
+    version,
+    about = "Coordinate local agent jobs for issues"
+)]
+pub struct Cli {
+    /// Main YAML configuration. Relative asset paths use this file's directory.
+    #[arg(long, global = true, default_value = "verkstad.local.yaml")]
+    config: PathBuf,
+    /// Read environment references from this file (defaults to .env when present).
+    #[arg(long, global = true)]
+    env_file: Option<PathBuf>,
+    /// Write machine-readable command output.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Generate an installation's configuration and templates.
+    Init {
+        /// Work source to configure.
+        #[arg(long, value_enum)]
+        source: SourceType,
+    },
+    /// Inspect configuration and role definitions.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Check sources, storage, images and provider CLIs.
+    Doctor {
+        /// Repair missing structure in the configured work sources.
+        #[arg(long)]
+        fix: bool,
+        /// Restrict provider checks to one configured profile.
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Recover and supervise local jobs until a termination signal.
+    Run,
+    /// Pause an issue and stop its running turn.
+    Pause { issue: uuid::Uuid },
+    /// Return a paused issue to the ready queue.
+    Resume { issue: uuid::Uuid },
+    /// Cancel future work and stop the running turn.
+    Cancel { issue: uuid::Uuid },
+    /// Display a turn's retained stdout, stderr and outcome.
+    Logs { attempt: uuid::Uuid },
+    /// Reclaim a finished issue's caches.
+    Cleanup {
+        issue: uuid::Uuid,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    /// Show issues, their running turns and installation health.
+    Status { issue: Option<uuid::Uuid> },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Validate YAML, role assets, filters and environment references.
+    Validate,
+    /// Install changed configuration in the running supervisor.
+    Reload,
+}
+
+impl Cli {
+    pub async fn execute(self) -> Result<()> {
+        let defaults = PathBuf::from(".env");
+        let env = match self.env_file.as_ref() {
+            Some(path) => Environment::load(path)?,
+            None if defaults.try_exists()? => Environment::load(&defaults)?,
+            None => Environment::process(),
+        };
+        self.dispatch(&env)
+            .await
+            .map_err(|error| anyhow!("{}", env.redact(&format!("{error:#}"))))
+    }
+
+    async fn dispatch(self, env: &Environment) -> Result<()> {
+        if let Command::Init { source } = self.command {
+            let team = integrations::discover_init_team(source, env).await?;
+            config::write_defaults(
+                &self.config,
+                source,
+                team.as_ref(),
+                env.get("GITHUB_REPOSITORY"),
+            )?;
+            let loaded = LoadedConfig::load(&self.config)?;
+            return self.output(
+                &format!("Created {} with {} workflow(s) and {} agent(s)", self.config.display(), loaded.workflows.len(), loaded.roles.len()),
+                json!({"config": self.config, "hash": loaded.hash, "agents": loaded.roles.keys().collect::<Vec<_>>(),
+                    "workflows": loaded.workflows.keys().collect::<Vec<_>>(), "team": team.map(|t| t.key)}),
+            );
+        }
+        if let Command::Run = self.command {
+            return crate::service::run(&self.config, env).await;
+        }
+        if let Command::Config {
+            command: ConfigCommand::Reload,
+        } = self.command
+        {
+            let report = crate::control::reload(&self.config).await?;
+            return self.output(
+                &format!(
+                    "Installed configuration {}",
+                    report["revision"].as_str().unwrap_or_default()
+                ),
+                report,
+            );
+        }
+        use crate::scheduler::waits::Control;
+        let control = match &self.command {
+            Command::Pause { issue } => Some((issue, Control::Pause)),
+            Command::Resume { issue } => Some((issue, Control::Resume)),
+            Command::Cancel { issue } => Some((issue, Control::Cancel)),
+            _ => None,
+        };
+        if let Some((issue, control)) = control {
+            let outcome = crate::control::send(&self.config, *issue, control).await?;
+            return self.output(
+                &format!(
+                    "{} {} (pending control {:?})",
+                    outcome.issue_id, outcome.state, outcome.control_intent
+                ),
+                serde_json::to_value(outcome)?,
+            );
+        }
+        if let Command::Cleanup { issue, confirm } = &self.command {
+            anyhow::ensure!(*confirm, "cleanup requires --confirm");
+            let report = crate::control::cleanup(&self.config, *issue).await?;
+            return self.output(
+                &format!("Cleaned workspace caches for {}", report["issue_id"]),
+                report,
+            );
+        }
+        match &self.command {
+            Command::Logs { attempt } => {
+                let report = crate::operator::logs(&self.config, env, *attempt).await?;
+                return self.output(&crate::operator::display_logs(&report), report);
+            }
+            Command::Status { issue } => {
+                let report = crate::operator::status(&self.config, env, *issue).await?;
+                return self.output(&crate::status::display(&report), report);
+            }
+            _ => {}
+        }
+        let loaded = LoadedConfig::load(&self.config)?;
+        match self.command {
+            Command::Config {
+                command: ConfigCommand::Validate,
+            } => self.output(
+                &format!(
+                    "Configuration valid ({} workflows, {} agents, {})",
+                    loaded.workflows.len(),
+                    loaded.roles.len(),
+                    loaded.hash
+                ),
+                loaded.validation_report(env)?,
+            ),
+            Command::Doctor { fix, ref profile } => {
+                self.doctor(&loaded, env, fix, profile.as_deref()).await
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn doctor(
+        &self,
+        loaded: &LoadedConfig,
+        env: &Environment,
+        fix: bool,
+        profile: Option<&str>,
+    ) -> Result<()> {
+        use std::fmt::Write as _;
+        let mut sources = Vec::new();
+        let mut source_message = String::new();
+        let mut source_failed = false;
+        for (id, workflow) in &loaded.workflows {
+            let mut repairs = Vec::new();
+            let mut repair_error = None;
+            let check = match integrations::open(workflow, env, &loaded.main.transport) {
+                Ok(source) => {
+                    let initial = source.check().await;
+                    if fix {
+                        match source.fix().await {
+                            Ok(done) => {
+                                repairs =
+                                    done.into_iter().map(|repair| env.redact(&repair)).collect();
+                                for repair in &repairs {
+                                    eprintln!("{id}: {repair}");
+                                }
+                            }
+                            Err(error) => {
+                                let detail = env.redact(&format!("{error:#}"));
+                                eprintln!("{id}: repair failed: {detail}");
+                                repair_error = Some(detail);
+                            }
+                        }
+                        source.check().await
+                    } else {
+                        initial
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            let mut findings = check.unwrap_or_else(|error| {
+                vec![integrations::Finding {
+                    problem: format!("source check failed: {error:#}"),
+                    fixable: false,
+                }]
+            });
+            if let Some(error) = &repair_error
+                && findings.is_empty()
+            {
+                findings.push(integrations::Finding {
+                    problem: format!("source repair failed: {error}"),
+                    fixable: false,
+                });
+            }
+            source_failed |= !findings.is_empty();
+            if findings.is_empty() {
+                writeln!(source_message, "{id}: source ready")?;
+            }
+            for finding in &mut findings {
+                finding.problem = env.redact(&finding.problem);
+                let repair = if finding.fixable {
+                    "fixable"
+                } else {
+                    "not fixable"
+                };
+                writeln!(source_message, "{id}: {} ({repair})", finding.problem)?;
+            }
+            sources.push(json!({"workflow":id,"findings":findings,"repairs":repairs,"repair_error":repair_error}));
+        }
+        if source_failed {
+            self.output(source_message.trim_end(), json!({"sources":sources}))?;
+            anyhow::bail!("source checks failed");
+        }
+
+        let other = async {
+            loaded.validate_environment(env)?;
+            let storage = &loaded.main.storage;
+            let store = Store::open(&storage.database, &storage.workspace_root).await?;
+            let diagnostics = store.diagnostics().await?;
+            store
+                .record_config(&loaded.hash, &serde_json::to_string(&loaded.snapshot)?)
+                .await?;
+            store.close().await?;
+            let engine =
+                crate::runtime::engine::Engine::connect(&loaded.main.runtime.docker_host)
+                    .await?;
+            let mut images = std::collections::BTreeMap::new();
+            for (name, settings) in &loaded.main.profiles {
+                if profile.is_none_or(|p| p == name) {
+                    images.insert(
+                        name,
+                        crate::runtime::doctor::probe(
+                            &engine,
+                            &loaded.main.runtime.docker_host,
+                            settings,
+                        )
+                        .await?,
+                    );
+                }
+            }
+            anyhow::ensure!(!images.is_empty(), "no matching configured profile");
+            let mut message = format!(
+                "SQLite {} at {} (journal {}, synchronous {}, foreign keys {}, busy timeout {} ms, migration {})",
+                diagnostics.sqlite_version,
+                storage.database.display(),
+                diagnostics.journal_mode,
+                diagnostics.synchronous,
+                diagnostics.foreign_keys,
+                diagnostics.busy_timeout_ms,
+                diagnostics.schema_version
+            );
+            for (name, probe) in &images {
+                message.push_str(&format!("\n{name}  {probe}"));
+            }
+            Ok::<_, anyhow::Error>((message,
+                json!({"database":storage.database,"sqlite":diagnostics,"config_hash":loaded.hash,"images":images})))
+        }.await;
+        match other {
+            Ok((message, mut report)) => {
+                report["sources"] = json!(sources);
+                source_message.push_str(&message);
+                self.output(&source_message, report)
+            }
+            Err(error) => {
+                self.output(
+                    source_message.trim_end(),
+                    json!({
+                        "sources":sources,"error":env.redact(&format!("{error:#}")),
+                    }),
+                )?;
+                Err(error)
+            }
+        }
+    }
+
+    fn output(&self, message: &str, value: Value) -> Result<()> {
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        } else {
+            println!("{message}");
+        }
+        Ok(())
+    }
+}
