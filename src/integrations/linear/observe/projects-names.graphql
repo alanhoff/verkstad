@@ -1,0 +1,3 @@
+query VerkstadFilterProjects($filter: ProjectFilter!) {
+  matches: projects(filter: $filter, first: 2) { nodes { id } }
+}

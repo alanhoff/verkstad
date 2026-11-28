@@ -1,0 +1,10 @@
+query VerkstadCommentPage($filter: CommentFilter!, $after: String, $first: Int!) {
+  comments(filter: $filter, after: $after, first: $first, orderBy: updatedAt, includeArchived: true) {
+    nodes {
+      id body createdAt updatedAt archivedAt
+      issue { id }
+      parent { id }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}

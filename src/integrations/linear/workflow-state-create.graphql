@@ -1,0 +1,3 @@
+mutation VerkstadCreateStatus($teamId: String!, $name: String!, $type: String!, $color: String!) {
+  workflowStateCreate(input: {teamId: $teamId, name: $name, type: $type, color: $color}) { success }
+}

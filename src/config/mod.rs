@@ -1,0 +1,255 @@
+mod defaults;
+mod environment;
+mod filter;
+pub(crate) mod snapshots;
+pub mod source;
+mod types;
+mod validate;
+
+pub use defaults::{InitTeam, write_defaults};
+pub use environment::Environment;
+pub use filter::{Filter, Operand, Predicate};
+pub use types::*;
+pub(crate) use validate::repository;
+
+use crate::domain::sha256;
+use anyhow::{Context, Result, bail, ensure};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+fn host_service_credentials<'a>(
+    main: &'a Config,
+    workflows: &'a BTreeMap<String, Workflow>,
+) -> impl Iterator<Item = &'a str> {
+    std::iter::once(main.github.token_env.as_str()).chain(
+        workflows
+            .values()
+            .filter_map(|workflow| workflow.source.credential()),
+    )
+}
+
+fn credential_variables<'a>(
+    main: &'a Config,
+    workflows: &'a BTreeMap<String, Workflow>,
+) -> Vec<&'a str> {
+    let mut names: Vec<_> = host_service_credentials(main, workflows).collect();
+    for profile in main.profiles.values() {
+        if let ProfileAuth::Env { env } = &profile.auth {
+            names.extend(env.values().map(|binding| binding.from_env.as_str()));
+        }
+    }
+    names
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedConfig {
+    pub main: Config,
+    pub roles: BTreeMap<String, Role>,
+    pub workflows: BTreeMap<String, Workflow>,
+    pub mcp_servers: BTreeMap<String, McpServer>,
+    /// Immutable input bytes. A running job must not reread changing role files from disk.
+    pub assets: BTreeMap<PathBuf, Vec<u8>>,
+    pub snapshot: Value,
+    pub hash: String,
+}
+
+impl LoadedConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let path =
+            fs::canonicalize(path).with_context(|| format!("open config {}", path.display()))?;
+        let base = path.parent().context("config has no directory")?;
+        let mut main: Config = read_yaml(&path)?;
+        main.storage.database = resolve(base, &main.storage.database)?;
+        main.storage.workspace_root = resolve(base, &main.storage.workspace_root)?;
+        for profile in main.profiles.values_mut() {
+            if let ProfileAuth::StateDirectory { path, .. } = &mut profile.auth {
+                *path = resolve(base, path)?;
+            }
+        }
+        let templates = &mut main.workspace_templates;
+        templates.agents_md = resolve(base, &templates.agents_md)?;
+        templates.skills_directory = resolve(base, &templates.skills_directory)?;
+        let mut assets = BTreeMap::new();
+        load_text(&templates.agents_md, &mut assets).context("workspace_templates.agents_md")?;
+        load_directory(&templates.skills_directory, &mut assets)
+            .context("workspace_templates.skills_directory")?;
+        let mut roles = BTreeMap::new();
+        let mut mcp_servers = BTreeMap::new();
+        for path in &mut main.roles_files {
+            *path = resolve(base, path)?;
+            let role_base = path.parent().context("role file has no directory")?;
+            let definitions: RoleFile = read_yaml(path)?;
+            for (name, server) in definitions.mcp_servers {
+                ensure!(
+                    mcp_servers.insert(name.clone(), server).is_none(),
+                    "duplicate MCP server {name}"
+                );
+            }
+            for (id, mut role) in definitions.roles {
+                ensure!(!roles.contains_key(&id), "duplicate role ID {id}");
+                role.instructions_file = resolve(role_base, &role.instructions_file)?;
+                load_text(&role.instructions_file, &mut assets)
+                    .with_context(|| format!("role {id} instructions_file"))?;
+                for skill in &mut role.skills {
+                    *skill = resolve(role_base, skill)?;
+                    ensure!(
+                        skill.join("SKILL.md").is_file(),
+                        "role {id} skill directory requires SKILL.md"
+                    );
+                    load_directory(skill, &mut assets)
+                        .with_context(|| format!("role {id} skills"))?;
+                }
+                roles.insert(id, role);
+            }
+        }
+        let mut workflows = BTreeMap::new();
+        for path in &mut main.workflows {
+            *path = resolve(base, path)?;
+            let mut workflow: Workflow = read_yaml(path)?;
+            if let WorkflowSource::Csv { config, .. } = &mut workflow.source {
+                let workflow_dir = path.parent().context("workflow has no directory")?;
+                config.path = resolve(workflow_dir, &config.path).context("CSV source path")?;
+            }
+            let id = workflow.id.clone();
+            ensure!(
+                workflows.insert(id.clone(), workflow).is_none(),
+                "duplicate workflow ID {id}"
+            );
+        }
+        validate::config(&main, &roles, &mcp_servers, &workflows)?;
+        let digests: BTreeMap<_, _> = assets.iter().map(|(p, bytes)| (p, sha256(bytes))).collect();
+        let snapshot = json!({"config":main, "roles":roles, "workflows":workflows,
+            "mcp_servers":mcp_servers, "asset_sha256":digests});
+        let hash = sha256(&serde_json::to_vec(&snapshot)?);
+        Ok(Self {
+            main,
+            roles,
+            workflows,
+            mcp_servers,
+            assets,
+            snapshot,
+            hash,
+        })
+    }
+
+    pub fn validate_environment(&self, env: &Environment) -> Result<()> {
+        let config = &self.main;
+        let mut required: BTreeSet<_> = credential_variables(config, &self.workflows)
+            .into_iter()
+            .collect();
+        for profile in config.profiles.values() {
+            required.extend(profile.environment.values().map(|r| r.from_env.as_str()));
+        }
+        // A defined server that no role lists needs no token.
+        required.extend(
+            self.roles
+                .values()
+                .flat_map(|role| &role.mcp_servers)
+                .filter_map(|name| self.mcp_servers.get(name))
+                .filter_map(|s| s.bearer_token_env.as_deref()),
+        );
+        for name in required {
+            ensure!(
+                env.get(name).is_some(),
+                "unresolved required environment reference {name}"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validation_report(&self, env: &Environment) -> Result<Value> {
+        self.validate_environment(env)?;
+        Ok(
+            json!({"valid": true, "hash": self.hash, "agents": self.roles.keys().collect::<Vec<_>>(),
+            "workflows": self.workflows.keys().collect::<Vec<_>>()}),
+        )
+    }
+
+    /// Validate a candidate before the caller atomically installs its snapshot.
+    pub fn check_reload(&self, candidate: &Self) -> Result<()> {
+        ensure!(
+            self.main.storage.database == candidate.main.storage.database
+                && self.main.storage.workspace_root == candidate.main.storage.workspace_root
+                && self.main.runtime.docker_host == candidate.main.runtime.docker_host
+                && self.main.gateway == candidate.main.gateway,
+            "database, workspace_root, docker_host or gateway change requires restart"
+        );
+        Ok(())
+    }
+}
+
+fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let raw = fs::read_to_string(path).with_context(|| format!("read YAML {}", path.display()))?;
+    let options = serde_saphyr::options! {
+        merge_keys: serde_saphyr::MergeKeyPolicy::Error,
+        reject_unsupported_tags: true, strict_booleans: true, with_snippet: false
+    };
+    serde_saphyr::from_str_with_options(&raw, options)
+        .with_context(|| format!("parse YAML {}", path.display()))
+}
+
+fn resolve(base: &Path, input: &Path) -> Result<PathBuf> {
+    ensure!(!input.as_os_str().is_empty(), "empty configuration path");
+    let mut result = PathBuf::new();
+    for part in base.join(input).components() {
+        match part {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                result.pop();
+            }
+            part => {
+                result.push(part.as_os_str());
+                match fs::canonicalize(&result) {
+                    Ok(actual) => result = actual,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        ensure!(
+                            !result.is_symlink(),
+                            "unresolved symlink {}",
+                            result.display()
+                        );
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("resolve {}", result.display()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn load_text(path: &Path, assets: &mut BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+    ensure!(path.is_file(), "missing file {}", path.display());
+    let text = fs::read_to_string(path)?;
+    ensure!(
+        !text.trim().is_empty(),
+        "empty instruction file {}",
+        path.display()
+    );
+    assets.insert(path.to_owned(), text.into_bytes());
+    Ok(())
+}
+
+fn load_directory(path: &Path, assets: &mut BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+    for entry in fs::read_dir(path).with_context(|| format!("read directory {}", path.display()))? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
+            load_directory(&path, assets)?;
+        } else if kind.is_file() {
+            assets.insert(path.clone(), fs::read(path)?);
+        } else {
+            bail!("unsupported skill file type at {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

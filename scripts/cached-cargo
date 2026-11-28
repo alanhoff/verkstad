@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+if ! command -v sccache >/dev/null 2>&1; then
+    echo 'cached-cargo needs sccache on PATH. Install it with cargo install --locked --version 0.20.1 sccache.' >&2
+    exit 127
+fi
+
+if [ -z "${CARGO_TARGET_DIR:-}${CARGO_BUILD_TARGET_DIR:-}" ]; then
+    # Isolate this mode from ordinary builds, even with a build.target-dir in Cargo config.
+    repo_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+    export CARGO_TARGET_DIR="$repo_dir/target/sccache"
+fi
+
+case ${SCCACHE_ALLOW_INCREMENTAL:-} in
+    1|cache) export CARGO_INCREMENTAL=1 ;;
+    *) export CARGO_INCREMENTAL=0 ;;
+esac
+export RUSTC_WRAPPER=sccache
+exec cargo "$@"

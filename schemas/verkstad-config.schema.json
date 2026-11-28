@@ -1,0 +1,403 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Config",
+  "type": "object",
+  "properties": {
+    "gateway": {
+      "$ref": "#/$defs/Gateway"
+    },
+    "github": {
+      "$ref": "#/$defs/Github"
+    },
+    "profiles": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Profile"
+      }
+    },
+    "repository_hints": {
+      "description": "Printed in each turn's brief.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RepositoryHint"
+      }
+    },
+    "roles_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "runtime": {
+      "$ref": "#/$defs/Runtime"
+    },
+    "storage": {
+      "$ref": "#/$defs/Storage"
+    },
+    "transport": {
+      "$ref": "#/$defs/Transport"
+    },
+    "workflows": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "workspace_templates": {
+      "$ref": "#/$defs/WorkspaceTemplates"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "storage",
+    "runtime",
+    "github",
+    "profiles",
+    "roles_files",
+    "workspace_templates",
+    "repository_hints",
+    "transport",
+    "gateway"
+  ],
+  "$defs": {
+    "CredentialStrategy": {
+      "type": "string",
+      "enum": [
+        "copy_credential_file"
+      ]
+    },
+    "EnvRef": {
+      "type": "object",
+      "properties": {
+        "from_env": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from_env"
+      ]
+    },
+    "Gateway": {
+      "type": "object",
+      "properties": {
+        "container_url": {
+          "description": "Base URL of `listen` as a job container reaches it.",
+          "type": "string"
+        },
+        "listen": {
+          "description": "Socket address the supervisor listens on.",
+          "type": "string"
+        },
+        "operator_token_env": {
+          "description": "Variable holding the operator token for the Verkstad server.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "listen",
+        "container_url"
+      ]
+    },
+    "Github": {
+      "type": "object",
+      "properties": {
+        "token_env": {
+          "description": "The gateway adds this token to the git transport of every job.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "token_env"
+      ]
+    },
+    "Profile": {
+      "type": "object",
+      "properties": {
+        "auth": {
+          "$ref": "#/$defs/ProfileAuth"
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/EnvRef"
+          }
+        },
+        "executable": {
+          "type": "string"
+        },
+        "image": {
+          "type": "string"
+        },
+        "job_timeout_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pin_subagent_settings": {
+          "description": "Restrict provider-native delegation to the selected model and reasoning effort.",
+          "type": "boolean"
+        },
+        "provider": {
+          "$ref": "#/$defs/Provider"
+        },
+        "reasoning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resources": {
+          "$ref": "#/$defs/Resources"
+        },
+        "unattended_mode": {
+          "$ref": "#/$defs/UnattendedMode"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "image",
+        "executable",
+        "auth",
+        "unattended_mode",
+        "environment",
+        "resources"
+      ]
+    },
+    "ProfileAuth": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/EnvRef"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "env"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "env"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "state_directory"
+            },
+            "path": {
+              "type": "string"
+            },
+            "provider": {
+              "$ref": "#/$defs/Provider"
+            },
+            "refresh_writes": {
+              "type": "boolean"
+            },
+            "strategy": {
+              "$ref": "#/$defs/CredentialStrategy"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "path",
+            "provider",
+            "strategy",
+            "refresh_writes"
+          ]
+        }
+      ]
+    },
+    "Provider": {
+      "type": "string",
+      "enum": [
+        "codex",
+        "claude"
+      ]
+    },
+    "RepositoryHint": {
+      "type": "object",
+      "properties": {
+        "base_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repository": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "repository"
+      ]
+    },
+    "Resources": {
+      "type": "object",
+      "properties": {
+        "cpus": {
+          "type": "number",
+          "format": "double"
+        },
+        "memory_mb": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "memory_mb",
+        "cpus"
+      ]
+    },
+    "Runtime": {
+      "type": "object",
+      "properties": {
+        "default_job_timeout_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "docker_host": {
+          "type": "string"
+        },
+        "max_active_issues": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "priority_aging_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 3600,
+          "minimum": 0
+        },
+        "scheduler_tick_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "shutdown_grace_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "timezone": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "docker_host",
+        "max_active_issues",
+        "scheduler_tick_seconds",
+        "shutdown_grace_seconds",
+        "timezone"
+      ]
+    },
+    "Storage": {
+      "type": "object",
+      "properties": {
+        "database": {
+          "type": "string"
+        },
+        "retain_workspaces": {
+          "type": "boolean"
+        },
+        "workspace_root": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "database",
+        "workspace_root",
+        "retain_workspaces"
+      ]
+    },
+    "Transport": {
+      "type": "object",
+      "properties": {
+        "backoff_initial_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "backoff_max_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "connect_timeout_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "request_timeout_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "connect_timeout_seconds",
+        "request_timeout_seconds",
+        "backoff_initial_seconds",
+        "backoff_max_seconds"
+      ]
+    },
+    "UnattendedMode": {
+      "type": "string",
+      "enum": [
+        "container_full_access"
+      ]
+    },
+    "WorkspaceTemplates": {
+      "type": "object",
+      "properties": {
+        "agents_md": {
+          "type": "string"
+        },
+        "skills_directory": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "agents_md",
+        "skills_directory"
+      ]
+    }
+  }
+}

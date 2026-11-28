@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+# Pin the upstream schema revision whose compatibility is recorded with the adapter.
+schema=$(mktemp --suffix=.graphql)
+trap 'rm -f "$schema"' EXIT
+curl --fail --silent --show-error --location \
+    https://raw.githubusercontent.com/linear/linear/2440c73cfd297aec89c85d5e46ea2c7068d4b0ba/packages/sdk/src/schema.graphql \
+    --output "$schema"
+printf '%s  %s\n' ee3d23e0c68f31f5297f752e86003592e6c7c7c440559a979a785516298fbc2a "$schema" | sha256sum --check --status
+npx --yes --package @graphql-inspector/cli@7.0.10 graphql-inspector validate 'src/integrations/linear/**/*.graphql' "$schema"

@@ -1,0 +1,247 @@
+# Install and operate Verkstad
+
+## Start a foreground installation
+
+Use a Linux account with Git and access to a local Docker Engine Unix socket. Install the Docker Buildx plugin to build the job images. Building the supervisor requires rustup, a C compiler and linker, pkg-config and OpenSSL development headers. On Debian, `build-essential`, `pkg-config` and `libssl-dev` provide the native build dependencies. On WSL2, keep the database and workspaces on the Linux filesystem. The Docker daemon must see the same host paths as the supervisor.
+
+Build the executable and job images from the Verkstad checkout.
+
+```sh
+rustup toolchain install
+./docker/build-providers
+cargo install --path . --locked
+mkdir -p ~/.local/share/verkstad
+cd ~/.local/share/verkstad
+```
+
+Populate a private `.env` in the installation directory, or supply variables through the supervisor's process environment. Set its file mode to `0600`. The process environment takes precedence. `--env-file PATH` selects a different file and `--config PATH` selects the main YAML. Relative workflow, storage and template paths resolve from that YAML. Relative agent assets resolve from the files listed in `roles_files`. A CSV path is relative to its workflow file. [Example environment file](../.env.example)
+
+| Variable in the shipped configuration | Purpose |
+| --- | --- |
+| `LINEAR_API_KEY` | Linear source credential and token for the Linear MCP server if listed by an agent. Needs permission to read issues, set statuses and write comments. Repairing missing statuses also needs permission to create workflow states. |
+| `LINEAR_TEAM_ID` | Optional team UUID for `init --source linear`. |
+| `GITHUB_TOKEN` | Default GitHub source token, GitHub MCP token, and git transport token. Source operations need labels and comments; the Issues source also closes and reopens issues. Repair needs permission to create repository labels. |
+| `GITHUB_REPOSITORY` | Optional `owner/repository` for the generated repository hint and the GitHub source. |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | Credentials for the two shipped agent profiles. The Codex CLI receives its key under `CODEX_API_KEY`. |
+| `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL` | Optional commit identity written into each job's git configuration. |
+| `VERKSTAD_MCP_TOKEN` | Optional operator token for the Verkstad MCP server. [Give agents MCP servers](#give-agents-mcp-servers) |
+
+Choose a source when initializing. Init writes configuration and templates, not source data.
+
+```sh
+verkstad init --source linear  # or github_issues, github_prs, csv
+verkstad config validate
+verkstad doctor --fix
+verkstad doctor
+```
+
+Review the generated workflow, repository hints and `runtime.max_active_issues`. List the workflow files to enable in the main YAML:
+
+```yaml
+workflows:
+  - ./workflows/linear.yaml
+```
+
+Each workflow owns its connection settings under `source.config`. These examples show the four shipped sources.
+
+**[Linear](../config/workflows/linear.yaml)**
+
+```yaml
+id: linear-delivery
+source:
+  type: linear
+  config:
+    endpoint: https://api.linear.app/graphql
+    auth: {kind: api_key, env: LINEAR_API_KEY}
+    poll_seconds: 30
+    reconciliation_seconds: 300
+    page_size: 50
+    teams:
+      - key: ENG
+        statuses: {working: In Progress, blocked: Blocked, scheduled: Scheduled, done: Done}
+  filter:
+    all:
+      - {field: team_key, op: eq, value: ENG}
+      - {field: label_name, op: eq, value: agent-ready}
+orchestrator: delivery-agent
+```
+
+Use `source.config.auth.kind: oauth` for a bearer token. Init can discover the team's key and status names if you supply `LINEAR_TEAM_ID` and `LINEAR_API_KEY`. Supply your own team mapping if those values are omitted.
+
+**[GitHub Issues](../config/workflows/github-issues.yaml)**
+
+```yaml
+id: github-issues-delivery
+source:
+  type: github_issues
+  config:
+    repository: example/repository
+    token_env: GITHUB_TOKEN
+    poll_seconds: 30
+    statuses: {working: "verkstad:working", blocked: "verkstad:blocked", scheduled: "verkstad:scheduled"}
+  filter:
+    all:
+      - {field: label, op: eq, value: agent-ready}
+orchestrator: delivery-agent
+```
+
+**[GitHub pull requests](../config/workflows/github-prs.yaml)**
+
+```yaml
+id: github-prs-delivery
+source:
+  type: github_prs
+  config:
+    repository: example/repository
+    token_env: GITHUB_TOKEN
+    poll_seconds: 30
+    statuses: {working: "verkstad:working", blocked: "verkstad:blocked", scheduled: "verkstad:scheduled"}
+  filter:
+    all:
+      - {field: label, op: eq, value: agent-ready}
+      - {field: draft, op: eq, value: false}
+orchestrator: delivery-agent
+```
+
+For either GitHub source, init leaves the placeholder if `GITHUB_REPOSITORY` is unset. Set the actual repository before running doctor. The default endpoint is `https://api.github.com` and the reply needle is `ANSWER:`. Both are configurable under `source.config`. Both sources filter by label, assignee, author, milestone, creation time and update time. Pull requests also support `base`, `head` and `draft`.
+
+**[CSV](../config/workflows/csv.yaml)**
+
+```yaml
+id: csv-delivery
+source:
+  type: csv
+  config:
+    path: ./work.csv
+    poll_seconds: 30
+orchestrator: delivery-agent
+```
+
+Use a writable CSV file on the supervisor host. It must have `id`, `title`, `status`, `question` and `answer` columns; `body` is optional. IDs are unique and non-empty. Other columns are included in the turn input and preserved. Filters can use any column with `eq` or `in` on strings, or `is_null` for an empty cell. Verkstad changes only `status`, `question` and `answer` on the rows it claims. Saving an old copy from a spreadsheet program can overwrite those changes.
+
+An omitted or empty `workflows` list pauses intake and prevents new turns. A workflow without a filter matches every open item within its source scope. If enabled workflows of the same type on the same remote match an unclaimed item, Verkstad reports the workflow IDs and claims nothing. Reloading does not change a run's owner or agents; polling and source writes use the active workflow settings.
+
+Run `verkstad run` in the foreground. From the same installation directory, `verkstad status` shows issues and their running turns. Press Ctrl-C or send SIGTERM for a supervised shutdown, which interrupts the running turns.
+
+## Status, replies and source health
+
+The run owner calls `verkstad.set_status` with `working` on the first turn and after it resumes. `block`, `schedule` and `finish` set `blocked`, `scheduled` and `done` in the source during the tool call. The run changes state only after a clean exit. Verkstad does not move source statuses on its own.
+
+| Source | How to reply to a blocking question | What done looks like |
+| --- | --- | --- |
+| Linear | Reply in the question's thread. | The configured done status. |
+| GitHub Issues | Post a later conversation comment containing `ANSWER:`, or the configured needle. Matching is case-sensitive. | The issue closes as completed. |
+| GitHub pull requests | Post a conversation comment containing the needle. Reviews and their inline comments do not count. | The pull request must already be closed. Verkstad does not merge or close it. |
+| CSV | Fill in the row's `answer` cell. Verkstad clears it when it posts a new question. | The `status` cell reads `done`. |
+
+`verkstad doctor` reports source findings before it checks storage or Docker. `verkstad doctor --fix` creates missing Linear statuses, GitHub status labels, or a missing CSV file and its control columns. It does not correct an unknown team, missing token permissions, malformed row IDs or invalid filter columns. Source repairs can run while the supervisor holds the storage lock; any subsequent storage lock error does not undo the repairs.
+
+A supervisor refuses new or changed workflows with source findings. After startup, a workflow with findings stops claiming issues and starting turns; running turns can finish. The supervisor rechecks healthy sources every five minutes and sources with findings every 30 seconds. Inspect holds with `verkstad status`.
+
+## Scope credentials per installation
+
+Keep source and git credentials on the supervisor host. CSV itself needs no token. A workflow only requires its own source credentials; configured profiles, listed MCP servers and git transport require their respective credentials as well. Limit the [Linear API key](https://linear.app/docs/api-and-webhooks#api-keys) to the teams the installation serves and the permissions its agents need. Select only the target repositories and necessary permissions on the [fine-grained GitHub token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token). Require pull requests and passing checks on each base branch. Workflow filters and repository hints don't restrict what a token can access.
+
+Workflows can name different credential variables. If they need separate job or git permissions, run them in separate installations. Give each its own config, private environment file and scoped credentials. Use separate `storage.database` and `storage.workspace_root` paths and separate `gateway.listen` addresses with matching `gateway.container_url` values. Set source scopes and filters so no issue matches both installations. Each supervisor only checks for overlapping workflows within its own installation.
+
+## Commands during a run
+
+| Command | What to inspect or change |
+| --- | --- |
+| `verkstad status ISSUE_UUID` | Source, display identifier and URL; source status, Verkstad state, wake time and recent turns. Omit the UUID to list all issues. |
+| `verkstad logs TURN_UUID` | A turn's final message, retained stdout and stderr, and metadata. Obtain its UUID from status. |
+| `verkstad pause ISSUE_UUID` | Stop the running turn and hold the issue. Its declared step is lost. |
+| `verkstad resume ISSUE_UUID` | Resume a paused issue, preserving any outstanding schedule or blocking question. |
+| `verkstad cancel ISSUE_UUID` | Stop the running turn and future work for the issue. |
+| `verkstad config reload` | Validate and install edits. Existing runs keep their pinned workflow and agent definitions, and use active installation settings. |
+| `verkstad cleanup ISSUE_UUID --confirm` | Remove a finished issue's native state, job directories and caches. |
+
+Add `--json` for machine-readable output. Under `roles` in any file listed in `roles_files`, each agent has an ID, profile, description, system instructions file, skills and MCP servers. Assign an agent to own a workflow with the workflow's `orchestrator` field. An agent can own one run and take ordinary turns in another. Both providers add the instructions file to their built-in instructions: Codex as developer instructions and Claude at the end of its system prompt.
+
+The default `storage.retain_workspaces: true` requires an explicit cleanup. Set it to `false` to reclaim a done or cancelled issue's caches automatically. Both paths keep the repositories, artifacts, scratchpad, session archives and each turn's retained output.
+
+## Give agents MCP servers
+
+The supervisor runs one HTTP listener, the gateway, for its job containers. The `gateway` block in the main YAML configures it.
+
+```yaml
+gateway:
+  listen: 127.0.0.1:7411
+  container_url: http://host.docker.internal:7411
+  operator_token_env: VERKSTAD_MCP_TOKEN
+```
+
+`listen` is the address the supervisor binds. `container_url` is the same listener as a job container reaches it. Docker Desktop resolves `host.docker.internal` to the host. A container on a native Linux engine cannot reach the host's loopback, so set `listen` to the bridge gateway address there, for example `172.17.0.1:7411`, and keep `host.docker.internal` in `container_url`. Verkstad maps that name to the bridge gateway for every job. A changed `gateway` block takes effect at the next `verkstad run` once no turn is unfinished. Until then the supervisor keeps the old block.
+
+Register HTTP MCP servers in an agent definitions file and list them on the agents that use them. The shipped agents list `verkstad`, `linear` and `github`.
+
+```yaml
+mcp_servers:
+  linear:
+    url: https://mcp.linear.app/mcp
+    bearer_token_env: LINEAR_API_KEY
+roles:
+  delivery-agent:
+    # Include description, profile, instructions_file and skills.
+    mcp_servers: [verkstad, linear]
+```
+
+A server URL uses `https://`, or `http://` on loopback. The gateway sends the value of `bearer_token_env` as `Authorization: Bearer`, and the token stays on the host. Each turn receives its own `VERKSTAD_TOKEN`, which ends when the turn is finalized. The CLI reaches `<container_url>/mcp/<name>` with that token. Of the job's headers the gateway forwards only `Accept`, `Content-Type`, `Last-Event-ID`, `User-Agent` and `Mcp-*`.
+
+`verkstad` names the built-in server. Agents can read status and logs for their own issue. Only its owner can call `set_status` (`status`), `next_turn` (optional `agent` and `prompt`), `schedule` (`at` as a future RFC 3339 timestamp), `block` (`question`), or `finish` (`summary`). The last decision applies after a clean exit. Pause, resume and cancel are operator-only.
+
+Git in every job reaches GitHub through the same listener. A git configuration mounted read-only for each turn rewrites `https://github.com/` to `<container_url>/git/github.com/` and sends the job token, and the gateway adds the host's GitHub token. Only git's smart-HTTP endpoints are forwarded.
+
+To reach the Verkstad server from your own MCP client, set `VERKSTAD_MCP_TOKEN`, the variable `operator_token_env` names, to a long random value before `verkstad run`, and export it in the shell that runs the commands below. Use your `listen` address in them. The operator token also unlocks `cleanup`, `config_validate`, `config_reload` and the issue tools for every issue. Those tools then listen on a TCP port that every local container can reach, and the token is all that stands in front of them. Verkstad speaks plain HTTP. To reach it over `https://` from another machine, put your own TLS proxy or tunnel in front of it.
+
+```sh
+claude mcp add --transport http verkstad http://127.0.0.1:7411/mcp/verkstad --header "Authorization: Bearer $VERKSTAD_MCP_TOKEN"
+```
+
+```sh
+codex mcp add verkstad --url http://127.0.0.1:7411/mcp/verkstad --bearer-token-env-var VERKSTAD_MCP_TOKEN
+```
+
+## Recover and troubleshoot
+
+The installation holds a writer lock on the SQLite database and workspace root. Stop the foreground process to run the storage portion of `doctor` against the same installation.
+
+For a backup, stop the supervisor, confirm there are no running turns, and copy the database with any remaining WAL/SHM files, its sibling `.evidence` directory, the full workspace root including hidden directories, and the installation configuration. Keep credentials in private storage. Restore matching paths and the same installation data before starting the supervisor.
+
+| Symptom | Operator action |
+| --- | --- |
+| Docker unavailable or an unknown container owns the issue | Restore the configured daemon and inspect the container by its recorded ID and labels. Verkstad retains ownership until it can reconcile the container. |
+| A run keeps failing turns | Read the failed turn's stdout, stderr and metadata with `verkstad logs`. Consecutive failures increase the delay before the owner runs again. |
+| A run stays blocked | Check `verkstad status` and follow the reply instruction in the posted question. A scheduled run wakes on its timer, not on source activity. |
+| A workflow is on hold | Run `verkstad doctor` to see the findings. Repair fixable findings with `verkstad doctor --fix`. |
+| An agent reports a missing MCP tool | Check that the pinned agent lists the server, its token has a value, and the container reaches `container_url`. Only the run owner sees decision tools. |
+
+Restart with `verkstad run` after an interruption. It inventories labeled containers and makes due waits eligible under the normal capacity limit.
+
+## Optional systemd user service
+
+This example assumes the binary and installation directory used above. Save it as `~/.config/systemd/user/verkstad.service` if the installation should run unattended.
+
+```ini
+[Unit]
+Description=Verkstad issue supervisor
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/verkstad
+ExecStart=%h/.cargo/bin/verkstad run
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target
+```
+
+Stop any foreground owner, then run `systemctl --user daemon-reload` and `systemctl --user enable --now verkstad.service`. Use `journalctl --user -u verkstad.service -f` to follow the supervisor's structured logs. Use `systemctl --user disable --now verkstad.service` to return to foreground operation.
+
+## Add a source
+
+1. Add its config, typed filter fields, and validation in `src/config/source/`, and add a `WorkflowSource` variant.
+2. Implement the `Source` trait in `src/integrations/` and dispatch to it from `open` there. Use the shared state functions for claims, observations and replies.
+3. Add a sample workflow and an init choice.

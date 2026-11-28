@@ -1,0 +1,8 @@
+[alias]
+check-workspace = "check --workspace --all-targets --locked"
+lint = "clippy --workspace --all-targets --locked -- -D warnings"
+verify = "test --workspace --locked"
+deps-features = "tree --workspace --locked --edges features"
+deps-duplicates = "tree --workspace --locked --duplicates"
+timings = "build -p verkstad --locked --timings"
+rebuild-reasons = "build -p verkstad --locked -vv"

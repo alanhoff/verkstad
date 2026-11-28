@@ -1,0 +1,8 @@
+query VerkstadMoreLabels($issue: String!, $after: String!, $first: Int!) {
+  issue(id: $issue) {
+    more: labels(after: $after, first: $first) {
+      nodes { id name }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}

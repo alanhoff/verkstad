@@ -1,0 +1,16 @@
+**
+!rust-toolchain.toml
+!Cargo.toml
+!Cargo.lock
+!.cargo/
+!.cargo/config.toml
+!src/
+!src/**
+!examples/
+!examples/**
+!config/
+!config/**
+!schemas/
+!schemas/**
+!migrations/
+!migrations/**

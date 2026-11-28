@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (( $# > 1 )); then
+    echo "Usage: $0 [git-revision]" >&2
+    exit 2
+fi
+
+cd "$(dirname "$0")/.."
+revision=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}")
+sample_dir=$(mktemp -d "${TMPDIR:-/tmp}/verkstad-build.XXXXXXXX")
+echo "Measuring $revision in $sample_dir"
+git archive "$revision" | tar -x -C "$sample_dir"
+cd "$sample_dir"
+
+export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_BUILD_DIR="$PWD/target"
+export CARGO_INCREMENTAL=1 RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER=""
+export CARGO_TERM_COLOR=never CARGO_LOG=cargo::compiler::fingerprint=info
+rustc -Vv
+cargo -V
+cargo fetch --locked
+
+measure() {
+    local stage=$1
+    echo
+    echo "$stage (offline, dev profile, default features)"
+    if ! { time cargo build -p verkstad --frozen --timings --verbose \
+            --message-format=json-render-diagnostics > "$stage.jsonl"; } 2> "$stage.log"; then
+        cat "$stage.log" >&2
+        return 1
+    fi
+    grep -E '^[[:space:]]*(Fresh |Dirty |Compiling |Timing report saved to |real[[:space:]])' "$stage.log"
+}
+
+TIMEFORMAT='real %3R s'
+measure cold
+measure unchanged
+# Include a source-only edit in the scratch checkout.
+printf '\nconst _: () = ();\n' >> src/main.rs
+measure edited

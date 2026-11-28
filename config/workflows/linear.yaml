@@ -1,0 +1,20 @@
+id: linear-delivery
+source:
+  type: linear
+  config:
+    endpoint: https://api.linear.app/graphql
+    auth: {kind: api_key, env: LINEAR_API_KEY}
+    poll_seconds: 30
+    reconciliation_seconds: 300
+    page_size: 50
+    teams:
+      - key: ENG
+        statuses: {working: In Progress, blocked: Blocked, scheduled: Scheduled, done: Done}
+  filter:
+    all:
+      - {field: team_key, op: in, values: [ENG]}
+      - {field: status_type, op: in, values: [unstarted, started]}
+      - any:
+          - {field: label_name, op: eq, value: agent-ready}
+          - {field: priority, op: eq, value: 1}
+orchestrator: delivery-agent

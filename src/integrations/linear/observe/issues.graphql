@@ -1,0 +1,10 @@
+query VerkstadIssuePage($filter: IssueFilter!, $after: String, $first: Int!, $archived: Boolean!) {
+  issues(filter: $filter, after: $after, first: $first, includeArchived: $archived, orderBy: updatedAt) {
+    nodes {
+      id identifier url title description priority createdAt updatedAt archivedAt trashed
+      team { id key } state { id name type } assignee { id } project { id name }
+      labels(first: 6) { nodes { id name } pageInfo { hasNextPage endCursor } }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
