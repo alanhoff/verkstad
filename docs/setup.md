@@ -197,7 +197,7 @@ Each profile has a separate login at `<database-path>.profiles/<profile-id>/auth
 | `verkstad turns ISSUE --state succeeded --limit 1` | Find a previous turn. Use `--before TURN` to page backwards. |
 | `verkstad logs TURN` | A turn's final message, retained stdout and stderr, and metadata. Obtain its ID from status or turns. |
 | `verkstad logs TURN --tail 20 --follow` | Follow a running turn's provider streams; Ctrl-C stops viewing without stopping the turn. |
-| `verkstad cp --issue ISSUE remote:/workspace/artifacts/report.md ./report.md` | Copy a retained regular file to a new local path. Reverse the operands to import a file. |
+| `verkstad cp --issue ISSUE remote:/workspace/artifacts/report.md ./report.md` | Copy a retained regular file to a new local path. |
 | `verkstad pause ISSUE_UUID` | Stop the running turn and hold the issue. Its declared step is lost. |
 | `verkstad resume ISSUE_UUID` | Resume a paused issue, preserving any outstanding schedule or blocking question. |
 | `verkstad cancel ISSUE_UUID` | Stop the running turn and future work for the issue. |
@@ -210,7 +210,7 @@ An issue can be specified by its UUID, exact source identifier (such as `owner/r
 
 Live following requires the supervisor and currently supports environment-based provider credentials. File-backed and refreshable credentials are rejected for live viewing; use retained logs after the turn ends. Add `--json` with `--follow` for one event per line.
 
-Issue copies currently accept regular files under `/workspace/artifacts` and `/workspace/repos` and require a new destination. Linked files and paths through links or mount points are rejected. Live-turn copy, recursive copy and overwriting are not yet available.
+Issue copies currently export regular files under `/workspace/artifacts` and `/workspace/repos` to a new destination. Linked files and paths through links or mount points are rejected. Imports, live-turn copy, recursive copy and overwriting are not yet available.
 
 The default `storage.retain_workspaces: true` requires an explicit cleanup. Set it to `false` to reclaim a done or cancelled issue's caches automatically. Both paths keep the repositories, artifacts, scratchpad, session archives and each turn's retained output.
 

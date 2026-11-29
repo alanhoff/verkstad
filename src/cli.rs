@@ -225,6 +225,10 @@ impl Cli {
                     !overwrite,
                     "overwrite is not yet available; choose a fresh destination"
                 );
+                anyhow::ensure!(
+                    source.starts_with("remote:"),
+                    "retained imports are not yet available"
+                );
                 let issue = crate::operator::resolve_issue(
                     config_path,
                     issue.as_deref().context("issue is required")?,
