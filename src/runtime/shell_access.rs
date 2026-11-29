@@ -20,6 +20,22 @@ use uuid::Uuid;
 const HELPER: &str = "/usr/local/bin/verkstad-shell-helper";
 
 pub(crate) async fn serve(stream: &mut UnixStream, store: &Store, attempt: Uuid) -> Result<()> {
+    serve_impl(stream, store, attempt, false).await
+}
+#[cfg(test)]
+pub(crate) async fn serve_test(
+    stream: &mut UnixStream,
+    store: &Store,
+    attempt: Uuid,
+) -> Result<()> {
+    serve_impl(stream, store, attempt, true).await
+}
+async fn serve_impl(
+    stream: &mut UnixStream,
+    store: &Store,
+    attempt: Uuid,
+    _test_arm: bool,
+) -> Result<()> {
     let id = attempt.to_string();
     let (installation, issue, name, docker, revision): (String,String,String,String,String) = store.call(move |db| {
         Ok(db.query_row("SELECT (SELECT id FROM installation WHERE singleton=1), issue_id,container_name,docker_id,config_revision FROM attempts WHERE id=? AND state='running'", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?)
@@ -88,6 +104,10 @@ pub(crate) async fn serve(stream: &mut UnixStream, store: &Store, attempt: Uuid)
     else {
         bail!("Docker detached shell helper")
     };
+    #[cfg(test)]
+    if _test_arm {
+        return test_relay(stream, store, session, &mut output, &mut input).await;
+    }
     // No ARM can be sent until authenticated restart receipts and relay exist.
     probe(&mut output, &mut input).await?;
     let report = serde_json::json!({"event":"unavailable", "session":session, "cleanup":"unconfirmed", "message":"shell session recovery is not implemented"});
@@ -133,6 +153,83 @@ async fn record_start_intent(store: &Store, session: Uuid) -> Result<()> {
             Ok(())
         })
         .await
+}
+
+// This test-only route is intentionally inaccessible in production builds. It
+// exercises the real supervisor and Engine attachment without asserting that
+// the unfinished recovery protocol makes interactive sessions safe to expose.
+#[cfg(test)]
+async fn test_relay<S, W>(
+    stream: &mut UnixStream,
+    store: &Store,
+    session: Uuid,
+    output: &mut S,
+    input: &mut W,
+) -> Result<()>
+where
+    S: futures_util::stream::Stream<Item = std::result::Result<LogOutput, bollard::errors::Error>>
+        + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut pending = Vec::new();
+    let hello = loop {
+        let frame = output
+            .try_next()
+            .await?
+            .context("helper disconnected before hello")?;
+        let LogOutput::StdOut { message } = frame else {
+            bail!("helper hello error")
+        };
+        pending.extend_from_slice(&message);
+        ensure!(pending.len() <= 32768, "helper frame too large");
+        if let Some(n) = pending.iter().position(|b| *b == b'\n') {
+            break pending.drain(..=n).collect::<Vec<_>>();
+        }
+    };
+    let value: serde_json::Value = serde_json::from_slice(&hello)?;
+    ensure!(
+        value["event"] == "hello" && value["version"] == 1,
+        "invalid helper version"
+    );
+    store.transaction(move |db| {
+        let changed = db.execute("UPDATE shell_sessions SET arm_intent=1 WHERE id=? AND phase='started_unarmed' AND exec_id IS NOT NULL AND EXISTS (SELECT 1 FROM attempts WHERE attempts.id=shell_sessions.attempt_id AND attempts.state='running' AND attempts.docker_id=shell_sessions.container_id)", [session.to_string()])?;
+        ensure!(changed == 1, "shell session no longer eligible for ARM"); Ok(())
+    }).await?;
+    input
+        .write_all(b"{\"type\":\"arm\",\"rows\":12,\"columns\":40}\n")
+        .await?;
+    let (read, mut viewer) = stream.split();
+    // Test frames are small and only the original viewer can send renewals.
+    let mut client = BufReader::new(read);
+    loop {
+        tokio::select! {
+            frame = output.try_next() => {
+                let Some(LogOutput::StdOut { message }) = frame? else { break };
+                pending.extend_from_slice(&message);
+                ensure!(pending.len() <= 32768, "helper frame too large");
+                while let Some(n) = pending.iter().position(|b| *b == b'\n') {
+                    let frame: Vec<u8> = pending.drain(..=n).collect();
+                    let event: serde_json::Value = serde_json::from_slice(&frame)?;
+                    if event["event"] == "challenge" {
+                        let ack = serde_json::json!({"type":"ack", "id":event["id"]});
+                        input.write_all(format!("{ack}\n").as_bytes()).await?;
+                    } else {
+                        viewer.write_all(&frame).await?;
+                    }
+                }
+            }
+            frame = async { let mut frame = Vec::new(); let n = (&mut client).take(32769).read_until(b'\n', &mut frame).await?; Ok::<_,std::io::Error>((n,frame)) } => {
+                let (n, frame) = frame?;
+                if n == 0 { input.shutdown().await?; break; }
+                ensure!(n <= 32768 && frame.last() == Some(&b'\n'), "invalid viewer frame");
+                let value: serde_json::Value = serde_json::from_slice(&frame)?;
+                ensure!(value["type"] == "input", "unsupported viewer frame");
+                input.write_all(&frame).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks an unarmed helper handshake and closes input without granting a lease.

@@ -34,6 +34,10 @@ enum Request {
     Shell {
         attempt: Uuid,
     },
+    #[cfg(test)]
+    TestShell {
+        attempt: Uuid,
+    },
     Import {
         issue: Uuid,
         operation: Uuid,
@@ -149,6 +153,18 @@ impl Socket {
                         }
                         return Ok(());
                     }
+                    #[cfg(test)]
+                    Ok(Request::TestShell { attempt }) => {
+                        let _permit = live_slots.try_acquire().context("too many live sessions")?;
+                        if let Err(error) =
+                            crate::runtime::shell_access::serve_test(&mut stream, store, attempt)
+                                .await
+                        {
+                            let event = serde_json::json!({"event":"error", "message":env.redact(&format!("{error:#}"))});
+                            let _ = stream.write_all(format!("{event}\n").as_bytes()).await;
+                        }
+                        return Ok(());
+                    }
                     Ok(Request::Shell { attempt }) => {
                         let _permit = live_slots.try_acquire().context("too many live sessions")?;
                         if let Err(error) =
@@ -225,6 +241,8 @@ impl Socket {
                             Request::Control { .. } => unreachable!(),
                             Request::Follow { .. } => unreachable!(),
                             Request::Shell { .. } => unreachable!(),
+                            #[cfg(test)]
+                            Request::TestShell { .. } => unreachable!(),
                             Request::Import { .. } => unreachable!(),
                             Request::ImportReceipt { .. } => unreachable!(),
                         };
@@ -498,6 +516,232 @@ pub async fn cleanup(config: &Path, issue: Uuid) -> Result<Value> {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_shell_runs_through_socket_and_fake_engine_to_real_helper() -> Result<()> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let temp = tempfile::tempdir()?;
+        let config = temp.path().join("config.yaml");
+        crate::config::write_defaults(&config, crate::config::SourceType::Csv, None, None)?;
+        let socket_path = temp.path().join("engine.sock");
+        let text = fs::read_to_string(&config)?.replace(
+            "unix:///var/run/docker.sock",
+            &format!("unix://{}", socket_path.display()),
+        );
+        fs::write(&config, text)?;
+        let cfg = crate::config::LoadedConfig::load(&config)?;
+        ensure!(
+            cfg.main.runtime.docker_host == format!("unix://{}", socket_path.display()),
+            "fixture Docker socket not configured"
+        );
+        let root = cfg.main.storage.workspace_root.clone();
+        let store = Store::open(&cfg.main.storage.database, &root).await?;
+        crate::config::snapshots::save(&store, &cfg).await?;
+        let issue = Uuid::new_v4();
+        let attempt = Uuid::new_v4();
+        let ws = crate::runtime::workspace::Workspace::seed(&cfg, issue)?;
+        let workspace = ws.root.to_string_lossy().to_string();
+        let metadata = fs::metadata(&ws.root)?;
+        let user = format!("{}:{}", metadata.uid(), metadata.gid());
+        let docker_id = "a".repeat(64);
+        let container_name = format!("verkstad-job-{}", attempt.simple());
+        let revision = cfg.hash.clone();
+        let docker_for_db = docker_id.clone();
+        let name_for_db = container_name.clone();
+        store.transaction(move |db| {
+            db.execute("INSERT INTO installation(singleton,id) VALUES(1,?)", [Uuid::new_v4().to_string()])?;
+            db.execute("INSERT INTO issues(id,identifier,url,workflow_id,owner_agent_id,config_revision,state,remote_snapshot_json,workspace_path,created_at_ms,updated_at_ms) VALUES(?,'fixture','url','wf','agent',?,'running','{}',?,0,0)", rusqlite::params![issue.to_string(),revision,workspace])?;
+            db.execute("INSERT INTO attempts(id,issue_id,agent_id,profile_id,config_revision,state,container_name,docker_id,created_at_ms) VALUES(?,?,'agent','profile',?,'running',?,?,0)", rusqlite::params![attempt.to_string(),issue.to_string(),revision,name_for_db,docker_for_db])?;
+            Ok(())
+        }).await?;
+        let installation: String = store
+            .call(|db| {
+                Ok(
+                    db.query_row("SELECT id FROM installation WHERE singleton=1", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .await?;
+        let inspect = serde_json::json!({"Id":docker_id,"Name":format!("/{container_name}"),"Image":"sha256:fixture","Config":{"User":user,"Labels":{"verkstad.installation":installation,"verkstad.issue":issue.to_string(),"verkstad.attempt":attempt.to_string()}},"State":{"Status":"running","Running":true,"Paused":false,"StartedAt":"2026-01-01T00:00:00Z"},"Mounts":[]}).to_string();
+        let listener = UnixListener::bind(&socket_path)?;
+        let (finished, completed) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut finished = Some(finished);
+            loop {
+                let (mut connection, _) = listener.accept().await?;
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                let headers_end = loop {
+                    let n = connection.read(&mut buffer).await?;
+                    ensure!(n > 0, "fake Engine request EOF");
+                    bytes.extend_from_slice(&buffer[..n]);
+                    if let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                    ensure!(bytes.len() < 65536, "fake Engine request too large");
+                };
+                let headers = String::from_utf8_lossy(&bytes[..headers_end]).to_string();
+                let size = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while bytes.len() < headers_end + size {
+                    let n = connection.read(&mut buffer).await?;
+                    ensure!(n > 0, "fake Engine body EOF");
+                    bytes.extend_from_slice(&buffer[..n]);
+                }
+                let first = headers.lines().next().context("request line")?;
+                let body = if first.contains("/version") {
+                    serde_json::json!({"ApiVersion":"1.53","MinAPIVersion":"1.24"}).to_string()
+                } else if first.contains("/containers/") && first.contains("/json") {
+                    inspect.clone()
+                } else if first.contains("/containers/") && first.contains("/exec") {
+                    let request: serde_json::Value =
+                        serde_json::from_slice(&bytes[headers_end..headers_end + size])?;
+                    ensure!(
+                        request["User"] == user
+                            && request["WorkingDir"] == "/workspace"
+                            && request["Tty"] == false
+                            && request["Cmd"][0] == "/usr/local/bin/verkstad-shell-helper",
+                        "unexpected exec config: {request}"
+                    );
+                    serde_json::json!({"Id":"fake-exec"}).to_string()
+                } else if first.contains("/exec/fake-exec/start") {
+                    connection
+                        .write_all(
+                            b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n",
+                        )
+                        .await?;
+                    let helper_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("target/debug/verkstad-shell-helper");
+                    let mut helper = tokio::process::Command::new(helper_path)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::null())
+                        .kill_on_drop(true)
+                        .spawn()?;
+                    let mut helper_in = helper.stdin.take().context("helper stdin")?;
+                    let mut helper_out = helper.stdout.take().context("helper stdout")?;
+                    let (mut read, mut write) = connection.into_split();
+                    let incoming = tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut read, &mut helper_in).await;
+                        let _ = helper_in.shutdown().await;
+                    });
+                    let outgoing = tokio::spawn(async move {
+                        let mut data = [0u8; 8192];
+                        loop {
+                            let n = helper_out.read(&mut data).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            let mut header = [0u8; 8];
+                            header[0] = 1;
+                            header[4..].copy_from_slice(&(n as u32).to_be_bytes());
+                            if write.write_all(&header).await.is_err()
+                                || write.write_all(&data[..n]).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok::<_, std::io::Error>(())
+                    });
+                    let status =
+                        tokio::time::timeout(Duration::from_secs(15), helper.wait()).await??;
+                    incoming.abort();
+                    outgoing.abort();
+                    if let Some(done) = finished.take() {
+                        let _ = done.send(status.code());
+                    }
+                    break;
+                } else {
+                    bail!("unexpected Engine request {first}")
+                };
+                connection.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut sentinel = std::process::Command::new("sleep").arg("30").spawn()?;
+        let (server_socket, mut viewer) = UnixStream::pair()?;
+        let (admin, _receiver): (Commands, _) = mpsc::channel(1);
+        let server_store = store.clone();
+        let control = tokio::spawn(async move {
+            Socket::serve(
+                server_socket,
+                &server_store,
+                &admin,
+                &crate::config::Environment::process(),
+                &Arc::new(Semaphore::new(1)),
+            )
+            .await
+        });
+        viewer
+            .write_all(&serde_json::to_vec(&Request::TestShell { attempt })?)
+            .await?;
+        viewer.write_all(b"\n").await?;
+        let mut viewer = BufReader::new(viewer);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let mut line = String::new();
+                ensure!(
+                    viewer.read_line(&mut line).await? > 0,
+                    "viewer EOF before ready"
+                );
+                let event: Value = serde_json::from_str(&line)?;
+                if event["event"] == "error" {
+                    bail!("{}", event);
+                }
+                if event["event"] == "started" {
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let data = STANDARD.encode(b"printf ROUNDTRIP_%s OK\n");
+        viewer
+            .get_mut()
+            .write_all(format!("{}\n", serde_json::json!({"type":"input","data":data})).as_bytes())
+            .await?;
+        let mut text = Vec::new();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let mut line = String::new();
+                ensure!(viewer.read_line(&mut line).await? > 0, "viewer EOF");
+                let event: Value = serde_json::from_str(&line)?;
+                if event["event"] == "error" {
+                    bail!("{}", event);
+                }
+                if event["event"] == "output" {
+                    text.extend(STANDARD.decode(event["data"].as_str().context("data")?)?);
+                    if String::from_utf8_lossy(&text).contains("ROUNDTRIP_OK") {
+                        break;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let armed: bool = store.call(move |db| Ok(db.query_row("SELECT arm_intent=1 AND exec_id='fake-exec' AND phase='started_unarmed' FROM shell_sessions WHERE attempt_id=?", [attempt.to_string()], |r| r.get(0))?)).await?;
+        ensure!(armed, "session was not journaled before ARM");
+        drop(viewer);
+        control.await??;
+        ensure!(
+            tokio::time::timeout(Duration::from_secs(15), completed).await?? == Some(42),
+            "helper drain not confirmed by fake Engine"
+        );
+        ensure!(sentinel.try_wait()?.is_none(), "provider sentinel exited");
+        let _ = sentinel.kill();
+        let _ = sentinel.wait();
+        server.await??;
+        store.close().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn shell_request_refuses_unknown_turn_before_engine_access() -> Result<()> {
