@@ -1,9 +1,9 @@
 use crate::config::{Environment, LoadedConfig, SourceType};
 use crate::{config, integrations, store::Store};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -12,11 +12,12 @@ use std::path::PathBuf;
     about = "Coordinate local agent jobs for issues"
 )]
 pub struct Cli {
-    /// Main YAML configuration. Relative asset paths use this file's directory.
-    #[arg(long, global = true, default_value = "verkstad.local.yaml")]
-    config: PathBuf,
-    /// Read environment references from this file (defaults to .env when present).
-    #[arg(long, global = true)]
+    /// Main YAML configuration. Defaults to $XDG_CONFIG_HOME/verkstad/verkstad.local.yaml
+    /// with an absolute XDG_CONFIG_HOME, or ~/.config/verkstad/verkstad.local.yaml.
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// Read environment references from this file (defaults to .env beside the main YAML).
+    #[arg(long, global = true, value_name = "PATH")]
     env_file: Option<PathBuf>,
     /// Write machine-readable command output.
     #[arg(long, global = true)]
@@ -75,43 +76,54 @@ enum ConfigCommand {
     Reload,
 }
 
+fn default_config_path() -> Result<PathBuf> {
+    let absolute_env_path = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let config_home = absolute_env_path("XDG_CONFIG_HOME")
+        .or_else(|| absolute_env_path("HOME").map(|home| home.join(".config")))
+        .context("set XDG_CONFIG_HOME or HOME to an absolute path or pass --config PATH")?;
+    Ok(config_home.join("verkstad/verkstad.local.yaml"))
+}
+
 impl Cli {
     pub async fn execute(self) -> Result<()> {
-        let defaults = PathBuf::from(".env");
-        let env = match self.env_file.as_ref() {
-            Some(path) => Environment::load(path)?,
-            None if defaults.try_exists()? => Environment::load(&defaults)?,
-            None => Environment::process(),
-        };
-        self.dispatch(&env)
+        let config_path = self.config.clone().map_or_else(default_config_path, Ok)?;
+        let env = match self.env_file.as_deref() {
+            Some(path) => Environment::load(path),
+            None => Environment::load_if_present(&config_path.with_file_name(".env")),
+        }?;
+        self.dispatch(&config_path, &env)
             .await
             .map_err(|error| anyhow!("{}", env.redact(&format!("{error:#}"))))
     }
 
-    async fn dispatch(self, env: &Environment) -> Result<()> {
+    async fn dispatch(self, config_path: &Path, env: &Environment) -> Result<()> {
         if let Command::Init { source } = self.command {
             let team = integrations::discover_init_team(source, env).await?;
             config::write_defaults(
-                &self.config,
+                config_path,
                 source,
                 team.as_ref(),
                 env.get("GITHUB_REPOSITORY"),
             )?;
-            let loaded = LoadedConfig::load(&self.config)?;
+            let loaded = LoadedConfig::load(config_path)?;
             return self.output(
-                &format!("Created {} with {} workflow(s) and {} agent(s)", self.config.display(), loaded.workflows.len(), loaded.roles.len()),
-                json!({"config": self.config, "hash": loaded.hash, "agents": loaded.roles.keys().collect::<Vec<_>>(),
+                &format!("Created {} with {} workflow(s) and {} agent(s)", config_path.display(), loaded.workflows.len(), loaded.roles.len()),
+                json!({"config": config_path, "hash": loaded.hash, "agents": loaded.roles.keys().collect::<Vec<_>>(),
                     "workflows": loaded.workflows.keys().collect::<Vec<_>>(), "team": team.map(|t| t.key)}),
             );
         }
         if let Command::Run = self.command {
-            return crate::service::run(&self.config, env).await;
+            return crate::service::run(config_path, env).await;
         }
         if let Command::Config {
             command: ConfigCommand::Reload,
         } = self.command
         {
-            let report = crate::control::reload(&self.config).await?;
+            let report = crate::control::reload(config_path).await?;
             return self.output(
                 &format!(
                     "Installed configuration {}",
@@ -128,7 +140,7 @@ impl Cli {
             _ => None,
         };
         if let Some((issue, control)) = control {
-            let outcome = crate::control::send(&self.config, *issue, control).await?;
+            let outcome = crate::control::send(config_path, *issue, control).await?;
             return self.output(
                 &format!(
                     "{} {} (pending control {:?})",
@@ -139,7 +151,7 @@ impl Cli {
         }
         if let Command::Cleanup { issue, confirm } = &self.command {
             anyhow::ensure!(*confirm, "cleanup requires --confirm");
-            let report = crate::control::cleanup(&self.config, *issue).await?;
+            let report = crate::control::cleanup(config_path, *issue).await?;
             return self.output(
                 &format!("Cleaned workspace caches for {}", report["issue_id"]),
                 report,
@@ -147,16 +159,16 @@ impl Cli {
         }
         match &self.command {
             Command::Logs { attempt } => {
-                let report = crate::operator::logs(&self.config, env, *attempt).await?;
+                let report = crate::operator::logs(config_path, env, *attempt).await?;
                 return self.output(&crate::operator::display_logs(&report), report);
             }
             Command::Status { issue } => {
-                let report = crate::operator::status(&self.config, env, *issue).await?;
+                let report = crate::operator::status(config_path, env, *issue).await?;
                 return self.output(&crate::status::display(&report), report);
             }
             _ => {}
         }
-        let loaded = LoadedConfig::load(&self.config)?;
+        let loaded = LoadedConfig::load(config_path)?;
         match self.command {
             Command::Config {
                 command: ConfigCommand::Validate,

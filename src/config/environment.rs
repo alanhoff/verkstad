@@ -17,9 +17,21 @@ impl Environment {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_path(path, false)
+    }
+
+    pub(crate) fn load_if_present(path: &Path) -> Result<Self> {
+        Self::load_path(path, true)
+    }
+
+    fn load_path(path: &Path, allow_missing: bool) -> Result<Self> {
+        let rows = match dotenvy::from_path_iter(path) {
+            Err(error) if allow_missing && error.not_found() => return Ok(Self::process()),
+            result => {
+                result.with_context(|| format!("open environment file {}", path.display()))?
+            }
+        };
         let mut values = BTreeMap::new();
-        let rows = dotenvy::from_path_iter(path)
-            .with_context(|| format!("open environment file {}", path.display()))?;
         for row in rows {
             // The dotenv parser error may contain the offending line and its value.
             let (key, value) =

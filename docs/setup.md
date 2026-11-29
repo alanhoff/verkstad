@@ -10,11 +10,11 @@ Build the executable and job images from the Verkstad checkout.
 rustup toolchain install
 ./docker/build-providers
 cargo install --path . --locked
-mkdir -p ~/.local/share/verkstad
-cd ~/.local/share/verkstad
 ```
 
-Populate a private `.env` in the installation directory, or supply variables through the supervisor's process environment. Set its file mode to `0600`. The process environment takes precedence. `--env-file PATH` selects a different file and `--config PATH` selects the main YAML. Relative workflow, storage and template paths resolve from that YAML. Relative agent assets resolve from the files listed in `roles_files`. A CSV path is relative to its workflow file. [Example environment file](../.env.example)
+Verkstad uses `$XDG_CONFIG_HOME/verkstad/verkstad.local.yaml` when `XDG_CONFIG_HOME` is an absolute path, and `~/.config/verkstad/verkstad.local.yaml` otherwise. Use `--config PATH` to select another installation. Run `init`, `run`, and operator commands from any working directory.
+
+Place a private `.env` next to the selected YAML and set its file mode to `0600`, or supply variables through the supervisor's process environment. Use `--env-file PATH` to select a file elsewhere. Process variables take precedence over file values. Relative workflow, storage and template paths resolve from the YAML. Relative agent assets resolve from the files listed in `roles_files`. A CSV path is relative to its workflow file. [Example environment file](../.env.example)
 
 | Variable in the shipped configuration | Purpose |
 | --- | --- |
@@ -34,6 +34,8 @@ verkstad config validate
 verkstad doctor --fix
 verkstad doctor
 ```
+
+To keep an installation in the previous setup directory, use `--config ~/.local/share/verkstad/verkstad.local.yaml` on supervisor and operator commands. To adopt the new default, stop the supervisor and copy the YAML, `.env` if present, and its workflow, role and template files into the default configuration directory. In the copied YAML, point `storage.database` and `storage.workspace_root` at their original absolute paths. Update any relative CSV or provider state paths that refer to data left in the previous directory. Restart with `verkstad run`.
 
 Review the generated workflow, repository hints and `runtime.max_active_issues`. List the workflow files to enable in the main YAML:
 
@@ -121,7 +123,7 @@ Use a writable CSV file on the supervisor host. It must have `id`, `title`, `sta
 
 An omitted or empty `workflows` list pauses intake and prevents new turns. A workflow without a filter matches every open item within its source scope. If enabled workflows of the same type on the same remote match an unclaimed item, Verkstad reports the workflow IDs and claims nothing. Reloading does not change a run's owner or agents; polling and source writes use the active workflow settings.
 
-Run `verkstad run` in the foreground. From the same installation directory, `verkstad status` shows issues and their running turns. Press Ctrl-C or send SIGTERM for a supervised shutdown, which interrupts the running turns.
+Run `verkstad run` in the foreground. Use `verkstad status` to see issues and their running turns. Press Ctrl-C or send SIGTERM for a supervised shutdown, which interrupts the running turns.
 
 ## Status, replies and source health
 
@@ -220,7 +222,7 @@ Restart with `verkstad run` after an interruption. It inventories labeled contai
 
 ## Optional systemd user service
 
-This example assumes the binary and installation directory used above. Save it as `~/.config/systemd/user/verkstad.service` if the installation should run unattended.
+This example uses the configuration defaults above. Save it as `~/.config/systemd/user/verkstad.service` if the installation should run unattended. Set any custom `XDG_CONFIG_HOME` in the service environment, or add `--config` and `--env-file` to `ExecStart` as needed.
 
 ```ini
 [Unit]
@@ -228,7 +230,6 @@ Description=Verkstad issue supervisor
 
 [Service]
 Type=simple
-WorkingDirectory=%h/.local/share/verkstad
 ExecStart=%h/.cargo/bin/verkstad run
 Restart=on-failure
 RestartSec=10
