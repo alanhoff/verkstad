@@ -37,9 +37,17 @@ async fn launches_use_pinned_agent_overrides_and_active_profile_defaults() -> Re
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("verkstad.yaml");
     write_defaults(&path, SourceType::Csv, None, None)?;
+    let current = fs::read_to_string(&path)?;
+    // Exercise jobs pinned to a grouped configuration before upgrading the installation.
+    let mut legacy: Config = serde_saphyr::from_str(&current)?;
+    legacy.agents.clear();
+    legacy.mcp_servers.clear();
+    legacy.roles_files = vec!["./agents/core.yaml".into()];
+    fs::write(&path, serde_saphyr::to_string(&legacy)?)?;
     let roles_path = dir.path().join("agents/core.yaml");
-    let original_roles = fs::read_to_string(&roles_path)?;
-    let mut roles = String::from("roles:\n");
+    let mut roles = String::from(
+        "mcp_servers:\n  github:\n    url: https://api.githubcopilot.com/mcp/\n    bearer_token_env: GITHUB_TOKEN\nroles:\n",
+    );
     for (agent, profile, overrides, ..) in cases {
         roles.push_str(&format!(
             "  {agent}:\n    description: Test agent\n    profile: {profile}\n    instructions_file: prompts/delivery.md\n    skills: []\n{overrides}"
@@ -51,9 +59,9 @@ async fn launches_use_pinned_agent_overrides_and_active_profile_defaults() -> Re
     let store = Store::open(&storage.database, &storage.workspace_root).await?;
     snapshots::save(&store, &pinned).await?;
     let pinned = snapshots::revision(&store, &pinned.hash).await?;
+    assert!(pinned.mcp_servers.contains_key("github"));
 
-    fs::write(&roles_path, original_roles)?;
-    let mut config: Config = serde_saphyr::from_str(&fs::read_to_string(&path)?)?;
+    let mut config: Config = serde_saphyr::from_str(&current)?;
     config.runtime.max_active_issues = u32::try_from(cases.len())?;
     for profile in config.profiles.values_mut() {
         profile.model = Some("profile-model".into());

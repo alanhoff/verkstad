@@ -1,0 +1,6 @@
+id: code-agent
+description: Make and check a repository change.
+profile: claude
+instructions_file: ./prompts/code-change.md
+skills: []
+mcp_servers: [verkstad, linear, github]

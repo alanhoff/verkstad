@@ -3,11 +3,24 @@
   "title": "Config",
   "type": "object",
   "properties": {
+    "agents": {
+      "description": "Paths to individual agent definitions.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "gateway": {
       "$ref": "#/$defs/Gateway"
     },
     "github": {
       "$ref": "#/$defs/Github"
+    },
+    "mcp_servers": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/McpServer"
+      }
     },
     "profiles": {
       "type": "object",
@@ -23,6 +36,7 @@
       }
     },
     "roles_files": {
+      "description": "Legacy files containing grouped agent definitions.",
       "type": "array",
       "items": {
         "type": "string"
@@ -54,7 +68,6 @@
     "runtime",
     "github",
     "profiles",
-    "roles_files",
     "workspace_templates",
     "repository_hints",
     "transport",
@@ -115,6 +128,24 @@
       "additionalProperties": false,
       "required": [
         "token_env"
+      ]
+    },
+    "McpServer": {
+      "type": "object",
+      "properties": {
+        "bearer_token_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
       ]
     },
     "Profile": {

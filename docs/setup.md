@@ -14,7 +14,7 @@ cargo install --path . --locked
 
 Verkstad uses `$XDG_CONFIG_HOME/verkstad/verkstad.local.yaml` when `XDG_CONFIG_HOME` is an absolute path, and `~/.config/verkstad/verkstad.local.yaml` otherwise. Use `--config PATH` to select another installation. Run `init`, `run`, and operator commands from any working directory.
 
-Place a private `.env` next to the selected YAML and set its file mode to `0600`, or supply variables through the supervisor's process environment. Use `--env-file PATH` to select a file elsewhere. Process variables take precedence over file values. Relative workflow, storage and template paths resolve from the YAML. Relative agent assets resolve from the files listed in `roles_files`. A CSV path is relative to its workflow file. [Example environment file](../.env.example)
+Place a private `.env` next to the selected YAML and set its file mode to `0600`, or supply variables through the supervisor's process environment. Use `--env-file PATH` to select a file elsewhere. Process variables take precedence over file values. Relative workflow, agent file, storage and template paths resolve from the main YAML. Agent instruction and skill paths are relative to the agent file. CSV paths are relative to the workflow file. [Example environment file](../.env.example)
 
 | Variable in the shipped configuration | Purpose |
 | --- | --- |
@@ -35,7 +35,7 @@ verkstad doctor --fix
 verkstad doctor
 ```
 
-To keep an installation in the previous setup directory, use `--config ~/.local/share/verkstad/verkstad.local.yaml` on supervisor and operator commands. To adopt the new default, stop the supervisor and copy the YAML, `.env` if present, and its workflow, role and template files into the default configuration directory. In the copied YAML, point `storage.database` and `storage.workspace_root` at their original absolute paths. Update any relative CSV or provider state paths that refer to data left in the previous directory. Restart with `verkstad run`.
+To keep an installation in the previous setup directory, use `--config ~/.local/share/verkstad/verkstad.local.yaml` on supervisor and operator commands. To adopt the new default, stop the supervisor and copy the YAML, `.env` if present, and its workflow, agent and template files into the default configuration directory. In the copied YAML, point `storage.database` and `storage.workspace_root` at their original absolute paths. Update any relative CSV or provider state paths that refer to data left in the previous directory. Restart with `verkstad run`.
 
 Review the generated workflow, repository hints and `runtime.max_active_issues`. List the workflow files to enable in the main YAML:
 
@@ -201,18 +201,37 @@ Each profile has a separate login at `<database-path>.profiles/<profile-id>/auth
 | `verkstad config reload` | Validate and install edits. Existing runs keep their pinned workflow and agent definitions, and use active installation settings. |
 | `verkstad cleanup ISSUE_UUID --confirm` | Remove a finished issue's native state, job directories and caches. |
 
-Add `--json` for machine-readable output. Under `roles` in any file listed in `roles_files`, each agent has an ID, profile, description, system instructions file, skills and MCP servers. Assign an agent to own a workflow with the workflow's `orchestrator` field. An agent can own one run and take ordinary turns in another. Both providers add the instructions file to their built-in instructions: Codex as developer instructions and Claude at the end of its system prompt.
-
-Set `model`, `reasoning` or both on an agent to override the corresponding profile defaults for that agent's turns. Omit a field or set it to `null` to inherit that profile setting. For example, add these fields to the Claude-backed code agent in `agents/core.yaml`.
-
-```yaml
-roles:
-  code-agent:
-    model: sonnet
-    reasoning: high
-```
+Add `--json` for machine-readable output.
 
 The default `storage.retain_workspaces: true` requires an explicit cleanup. Set it to `false` to reclaim a done or cancelled issue's caches automatically. Both paths keep the repositories, artifacts, scratchpad, session archives and each turn's retained output.
+
+## Define agents
+
+List each agent's YAML file under `agents` in the main configuration.
+
+```yaml
+agents:
+  - ./agents/delivery-agent.yaml
+  - ./agents/code-agent.yaml
+  - ./agents/review-agent.yaml
+```
+
+Every file defines one agent with a unique `id`. Use that ID in a workflow's `orchestrator` field to assign its owner. An agent can own one run and take ordinary turns in another. Codex receives the instructions file as developer instructions. Claude adds it at the end of its system prompt.
+
+Set `model`, `reasoning` or both in the agent file to override the corresponding profile defaults. Omit a field or set it to `null` to inherit the profile setting. This example configures the Claude-backed agent in `agents/code-agent.yaml`.
+
+```yaml
+id: code-agent
+description: Make and check a repository change.
+profile: claude
+instructions_file: ./prompts/code-change.md
+skills: []
+mcp_servers: [verkstad, github]
+model: sonnet
+reasoning: high
+```
+
+Existing `roles_files` entries still load. To migrate, move each entry from the old `roles` map into its own file and set `id` to the old map key. Keep the agent's relative instruction and skill paths valid from the new file. Move any shared MCP server definitions to `mcp_servers` in the main configuration, list the new paths under `agents`, and remove the migrated `roles_files` entries.
 
 ## Give agents MCP servers
 
@@ -227,18 +246,16 @@ gateway:
 
 `listen` is the address the supervisor binds. `container_url` is the same listener as a job container reaches it. Docker Desktop resolves `host.docker.internal` to the host. A container on a native Linux engine cannot reach the host's loopback, so set `listen` to the bridge gateway address there, for example `172.17.0.1:7411`, and keep `host.docker.internal` in `container_url`. Verkstad maps that name to the bridge gateway for every job. A changed `gateway` block takes effect at the next `verkstad run` once no turn is unfinished. Until then the supervisor keeps the old block.
 
-Register HTTP MCP servers in an agent definitions file and list them on the agents that use them. The shipped agents list `verkstad`, `linear` and `github`.
+Register shared HTTP MCP servers under `mcp_servers` in the main configuration.
 
 ```yaml
 mcp_servers:
   linear:
     url: https://mcp.linear.app/mcp
     bearer_token_env: LINEAR_API_KEY
-roles:
-  delivery-agent:
-    # Include description, profile, instructions_file and skills.
-    mcp_servers: [verkstad, linear]
 ```
+
+List the servers each agent can use under `mcp_servers` in its file, for example `mcp_servers: [verkstad, linear]`.
 
 A server URL uses `https://`, or `http://` on loopback. The gateway sends the value of `bearer_token_env` as `Authorization: Bearer`, and the token stays on the host. Each turn receives its own `VERKSTAD_TOKEN`, which ends when the turn is finalized. The CLI reaches `<container_url>/mcp/<name>` with that token. Of the job's headers the gateway forwards only `Accept`, `Content-Type`, `Last-Event-ID`, `User-Agent` and `Mcp-*`.
 

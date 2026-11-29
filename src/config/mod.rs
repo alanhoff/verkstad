@@ -88,10 +88,14 @@ impl LoadedConfig {
         load_directory(&templates.skills_directory, &mut assets)
             .context("workspace_templates.skills_directory")?;
         let mut roles = BTreeMap::new();
-        let mut mcp_servers = BTreeMap::new();
+        let mut mcp_servers = main.mcp_servers.clone();
+        for path in &mut main.agents {
+            *path = resolve(base, path)?;
+            let AgentFile { id, role } = read_yaml(path)?;
+            load_role(path, id, role, &mut roles, &mut assets)?;
+        }
         for path in &mut main.roles_files {
             *path = resolve(base, path)?;
-            let role_base = path.parent().context("role file has no directory")?;
             let definitions: RoleFile = read_yaml(path)?;
             for (name, server) in definitions.mcp_servers {
                 ensure!(
@@ -99,21 +103,8 @@ impl LoadedConfig {
                     "duplicate MCP server {name}"
                 );
             }
-            for (id, mut role) in definitions.roles {
-                ensure!(!roles.contains_key(&id), "duplicate role ID {id}");
-                role.instructions_file = resolve(role_base, &role.instructions_file)?;
-                load_text(&role.instructions_file, &mut assets)
-                    .with_context(|| format!("role {id} instructions_file"))?;
-                for skill in &mut role.skills {
-                    *skill = resolve(role_base, skill)?;
-                    ensure!(
-                        skill.join("SKILL.md").is_file(),
-                        "role {id} skill directory requires SKILL.md"
-                    );
-                    load_directory(skill, &mut assets)
-                        .with_context(|| format!("role {id} skills"))?;
-                }
-                roles.insert(id, role);
+            for (id, role) in definitions.roles {
+                load_role(path, id, role, &mut roles, &mut assets)?;
             }
         }
         let mut workflows = BTreeMap::new();
@@ -206,6 +197,34 @@ impl LoadedConfig {
         );
         Ok(())
     }
+}
+
+fn load_role(
+    path: &Path,
+    id: String,
+    mut role: Role,
+    roles: &mut BTreeMap<String, Role>,
+    assets: &mut BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<()> {
+    ensure!(
+        !roles.contains_key(&id),
+        "duplicate agent ID {id} in {}",
+        path.display()
+    );
+    let base = path.parent().context("agent file has no directory")?;
+    role.instructions_file = resolve(base, &role.instructions_file)?;
+    load_text(&role.instructions_file, assets)
+        .with_context(|| format!("agent {id} instructions_file"))?;
+    for skill in &mut role.skills {
+        *skill = resolve(base, skill)?;
+        ensure!(
+            skill.join("SKILL.md").is_file(),
+            "agent {id} skill directory requires SKILL.md"
+        );
+        load_directory(skill, assets).with_context(|| format!("agent {id} skills"))?;
+    }
+    roles.insert(id, role);
+    Ok(())
 }
 
 fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<T> {

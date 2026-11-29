@@ -1,13 +1,13 @@
 use super::source::linear::Field;
 use super::{
-    Config, Filter, Operand, Predicate, RepositoryHint, RoleFile, SourceType, Workflow,
+    AgentFile, Config, Filter, Operand, Predicate, RepositoryHint, SourceType, Workflow,
     WorkflowSource,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 pub struct InitTeam {
@@ -19,8 +19,22 @@ pub struct InitTeam {
 }
 
 const SAMPLE: &str = include_str!("../../config/verkstad.yaml");
-const SAMPLE_ROLES: &str = include_str!("../../config/agents/core.yaml");
 const LINEAR_SKILL: &str = "templates/skills/linear-issue/SKILL.md";
+
+const AGENT_FILES: &[(&str, &str)] = &[
+    (
+        "agents/delivery-agent.yaml",
+        include_str!("../../config/agents/delivery-agent.yaml"),
+    ),
+    (
+        "agents/code-agent.yaml",
+        include_str!("../../config/agents/code-agent.yaml"),
+    ),
+    (
+        "agents/review-agent.yaml",
+        include_str!("../../config/agents/review-agent.yaml"),
+    ),
+];
 
 const FILES: &[(&str, &str)] = &[
     (
@@ -127,30 +141,37 @@ pub fn write_defaults(
             base_branch: None,
         });
     }
-    let yaml = serde_saphyr::to_string(&config)?;
-    let workflow_yaml = serde_saphyr::to_string(&workflow)?;
-    let mut files: Vec<(PathBuf, &str)> = FILES
+    if source != SourceType::Linear {
+        config.mcp_servers.remove("linear");
+    }
+    let mut files: Vec<_> = FILES
         .iter()
-        .map(|(name, data)| (base.join(name), *data))
+        .map(|(name, data)| (base.join(name), (*data).to_owned()))
         .collect();
-    let roles_yaml;
+    for (name, sample) in AGENT_FILES {
+        let content = if source == SourceType::Linear {
+            (*sample).to_owned()
+        } else {
+            let mut agent: AgentFile = serde_saphyr::from_str(sample)?;
+            agent.role.mcp_servers.retain(|name| name != "linear");
+            agent
+                .role
+                .skills
+                .retain(|path| !path.ends_with("linear-issue"));
+            serde_saphyr::to_string(&agent)?
+        };
+        files.push((base.join(name), content));
+    }
     if source == SourceType::Linear {
-        files.push((base.join("agents/core.yaml"), SAMPLE_ROLES));
         files.push((
             base.join(LINEAR_SKILL),
-            include_str!("../../config/templates/skills/linear-issue/SKILL.md"),
+            include_str!("../../config/templates/skills/linear-issue/SKILL.md").to_owned(),
         ));
-    } else {
-        let mut roles: RoleFile = serde_saphyr::from_str(SAMPLE_ROLES)?;
-        roles.mcp_servers.remove("linear");
-        for role in roles.roles.values_mut() {
-            role.mcp_servers.retain(|name| name != "linear");
-            role.skills.retain(|path| !path.ends_with("linear-issue"));
-        }
-        roles_yaml = serde_saphyr::to_string(&roles)?;
-        files.push((base.join("agents/core.yaml"), roles_yaml.as_str()));
     }
-    files.push((base.join(workflow_path), workflow_yaml.as_str()));
+    files.push((
+        base.join(workflow_path),
+        serde_saphyr::to_string(&workflow)?,
+    ));
     ensure!(
         files.iter().all(|(asset, _)| !asset.starts_with(&path)),
         "configuration file collides with a bundled asset"
@@ -160,7 +181,7 @@ pub fn write_defaults(
         "refusing to overwrite {}",
         path.display()
     );
-    files.push((path, yaml.as_str()));
+    files.push((path, serde_saphyr::to_string(&config)?));
     // Publish the config last. After interruption already-published assets can be reused.
     let mut missing = Vec::new();
     for (dest, content) in files {
