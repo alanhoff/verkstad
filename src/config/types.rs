@@ -296,6 +296,12 @@ pub struct McpServer {
 pub struct Role {
     pub description: String,
     pub profile: String,
+    /// Model override for this agent. Omission or null inherits the profile setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort override for this agent. Omission or null inherits the profile setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     pub instructions_file: PathBuf,
     pub skills: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -369,49 +369,43 @@ async fn materialize(
         image
     };
     cleanup::track(&coord.store, a, profile.provider).await?;
-    let (run, workspace) = create_launch(
-        &coord.store,
-        (cfg, pinned, &profile),
-        env,
-        a,
-        ws,
-        now,
-        image,
-    )
-    .await?;
-    Ok(Some((run, workspace, profile)))
+    create_launch(&coord.store, (cfg, pinned, profile), env, a, ws, now, image)
+        .await
+        .map(Some)
 }
 
 async fn create_launch(
     store: &Store,
-    (cfg, pinned, profile): (&LoadedConfig, &LoadedConfig, &Profile),
+    (cfg, pinned, mut profile): (&LoadedConfig, &LoadedConfig, Profile),
     env: &Environment,
     a: &Attempt,
     ws: &Workspace,
     now: i64,
     image: ProviderImage,
-) -> Result<(Launch, PreparedWorkspace)> {
+) -> Result<(Launch, PreparedWorkspace, Profile)> {
     let job: Uuid = a.id.parse()?;
     ensure!(
         image.provider == profile.provider.name(),
         "configured image provider differs from profile"
     );
-    let instructions = ws.instruction_hash(pinned, &a.agent_id)?;
-    let hash = sha256(&serde_json::to_vec(&(instructions, profile, &image.id))?);
-    let selected = session(store, ws, a, profile, hash).await?;
     let agent = &pinned.roles[&a.agent_id];
+    profile.model = agent.model.clone().or(profile.model);
+    profile.reasoning = agent.reasoning.clone().or(profile.reasoning);
+    let instructions = ws.instruction_hash(pinned, &a.agent_id)?;
+    let hash = sha256(&serde_json::to_vec(&(instructions, &profile, &image.id))?);
+    let selected = session(store, ws, a, &profile, hash).await?;
     let argv = providers::prepare(
-        profile,
+        &profile,
         job,
         selected.native_before.as_deref(),
         std::str::from_utf8(&pinned.assets[&agent.instructions_file])?,
         &agent.mcp_servers,
         &cfg.main.gateway.container_url,
     )?;
-    let workspace = ws.prepare(pinned, &a.agent_id, profile, &selected.id, job, true)?;
+    let workspace = ws.prepare(pinned, &a.agent_id, &profile, &selected.id, job, true)?;
     let prompt = brief(store, cfg, pinned, a).await?;
     let mut env_names: Vec<_> =
-        configured_environment(profile, env, workspace.environment.clone())?
+        configured_environment(&profile, env, workspace.environment.clone())?
             .into_keys()
             .chain([GATEWAY_TOKEN_ENV.to_owned(), "GIT_CONFIG_GLOBAL".to_owned()])
             .collect();
@@ -436,7 +430,7 @@ async fn create_launch(
     store
         .transaction(move |tx| save(tx, &attempt, &copy, &token, now))
         .await?;
-    Ok((run, workspace))
+    Ok((run, workspace, profile))
 }
 
 fn save(tx: &Transaction<'_>, a: &Attempt, run: &Launch, token: &str, now: i64) -> Result<()> {
@@ -610,3 +604,6 @@ pub async fn launch(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

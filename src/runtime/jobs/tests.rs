@@ -1,0 +1,132 @@
+use super::*;
+use crate::config::{Config, SourceType, snapshots, write_defaults};
+use std::fs;
+
+#[tokio::test]
+async fn launches_use_pinned_agent_overrides_and_active_profile_defaults() -> Result<()> {
+    let cases = [
+        (
+            "delivery-agent",
+            "codex",
+            "    model: agent-model\n    reasoning: null\n",
+            "agent-model",
+            ["-c", "model_reasoning_effort=\"low\""],
+        ),
+        (
+            "review-agent",
+            "codex",
+            "    reasoning: high\n",
+            "profile-model",
+            ["-c", "model_reasoning_effort=\"high\""],
+        ),
+        (
+            "code-agent",
+            "claude",
+            "    model: agent-model\n    reasoning: high\n",
+            "agent-model",
+            ["--effort", "high"],
+        ),
+        (
+            "default-agent",
+            "codex",
+            "",
+            "profile-model",
+            ["-c", "model_reasoning_effort=\"low\""],
+        ),
+    ];
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("verkstad.yaml");
+    write_defaults(&path, SourceType::Csv, None, None)?;
+    let roles_path = dir.path().join("agents/core.yaml");
+    let original_roles = fs::read_to_string(&roles_path)?;
+    let mut roles = String::from("roles:\n");
+    for (agent, profile, overrides, ..) in cases {
+        roles.push_str(&format!(
+            "  {agent}:\n    description: Test agent\n    profile: {profile}\n    instructions_file: prompts/delivery.md\n    skills: []\n{overrides}"
+        ));
+    }
+    fs::write(&roles_path, roles)?;
+    let pinned = LoadedConfig::load(&path)?;
+    let storage = &pinned.main.storage;
+    let store = Store::open(&storage.database, &storage.workspace_root).await?;
+    snapshots::save(&store, &pinned).await?;
+    let pinned = snapshots::revision(&store, &pinned.hash).await?;
+
+    fs::write(&roles_path, original_roles)?;
+    let mut config: Config = serde_saphyr::from_str(&fs::read_to_string(&path)?)?;
+    config.runtime.max_active_issues = u32::try_from(cases.len())?;
+    for profile in config.profiles.values_mut() {
+        profile.model = Some("profile-model".into());
+        profile.reasoning = Some("low".into());
+        if let ProfileAuth::Env { env } = &mut profile.auth {
+            for binding in env.values_mut() {
+                binding.from_env = "VERKSTAD_TEST_PROVIDER_KEY".into();
+            }
+        }
+    }
+    fs::write(&path, serde_saphyr::to_string(&config)?)?;
+    let active = LoadedConfig::load(&path)?;
+    let env_file = dir.path().join(".env");
+    fs::write(&env_file, "VERKSTAD_TEST_PROVIDER_KEY=test\n")?;
+    let env = Environment::load(&env_file)?;
+
+    for (agent, provider, _, model, reasoning) in cases {
+        let mut workflow = pinned.workflows["csv-delivery"].clone();
+        workflow.orchestrator = agent.into();
+        let root = active.main.storage.workspace_root.clone();
+        let revision = pinned.hash.clone();
+        let issue = store
+            .transaction(move |tx| {
+                let snapshot = IssueSnapshot {
+                    identifier: agent.into(),
+                    url: "https://example.test/issue".into(),
+                    title: "Test agent settings".into(),
+                    body: String::new(),
+                    status: "open".into(),
+                    labels: Vec::new(),
+                    priority: None,
+                };
+                admission::ingest_tx(
+                    tx,
+                    &root,
+                    &workflow,
+                    &revision,
+                    ("csv", agent),
+                    &snapshot,
+                    0,
+                )?
+                .context("test issue was not claimed")
+            })
+            .await?;
+        let attempt = admission::admit_next(&store, &active, 0)
+            .await?
+            .context("test turn was not admitted")?;
+        let profile = active.main.profiles[&attempt.profile_id].clone();
+        let image = ProviderImage {
+            id: "test-image".into(),
+            provider: provider.into(),
+            cli_version: "test".into(),
+        };
+        let workspace = Workspace::seed(&active, issue)?;
+        let (run, _, _) = create_launch(
+            &store,
+            (&active, &pinned, profile),
+            &env,
+            &attempt,
+            &workspace,
+            0,
+            image,
+        )
+        .await?;
+        assert!(
+            run.argv.windows(2).any(|args| args == ["--model", model]),
+            "{agent} should use model {model}"
+        );
+        assert!(
+            run.argv.windows(2).any(|args| args == reasoning),
+            "{agent} should use reasoning flags {reasoning:?}"
+        );
+    }
+    store.close().await?;
+    Ok(())
+}
