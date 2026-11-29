@@ -68,7 +68,12 @@ async fn supervise(
                     Admin::Cleanup(issue)=>match &coord{
                         Some(c)=>crate::operator::cleanup(c,&cfg,env,issue,now).await.map_err(|e|env.redact(&format!("{e:#}"))),
                         None=>Err("Docker inventory is unavailable for cleanup".into()),
-                    }
+                    },
+                    Admin::Import { issue, destination, staged } => {
+                        // Publication stays disabled until the durable journal and recovery path exist.
+                        drop((issue, destination, staged));
+                        Err("retained imports are not yet available".into())
+                    },
                 };
                 let _=reply.send(result);
             }

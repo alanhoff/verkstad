@@ -19,15 +19,33 @@ use uuid::Uuid;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    Control { issue: Uuid, action: Control },
+    Control {
+        issue: Uuid,
+        action: Control,
+    },
     Reload,
-    Cleanup { issue: Uuid },
-    Follow { attempt: Uuid, tail: usize },
+    Cleanup {
+        issue: Uuid,
+    },
+    Follow {
+        attempt: Uuid,
+        tail: usize,
+    },
+    Import {
+        issue: Uuid,
+        destination: String,
+        size: u64,
+    },
 }
 
 pub(crate) enum Admin {
     Reload,
     Cleanup(Uuid),
+    Import {
+        issue: Uuid,
+        destination: String,
+        staged: tempfile::NamedTempFile,
+    },
 }
 pub(crate) type Commands = mpsc::Sender<(Admin, oneshot::Sender<Result<Value, String>>)>;
 
@@ -119,12 +137,46 @@ impl Socket {
                         }
                         return Ok(());
                     }
+                    Ok(Request::Import {
+                        issue,
+                        destination,
+                        size,
+                    }) => {
+                        let _permit = live_slots
+                            .try_acquire()
+                            .context("too many transfer sessions")?;
+                        let response = match stage_import(&mut stream, store, size).await {
+                            Ok(staged) => {
+                                let (tx, rx) = oneshot::channel();
+                                admin
+                                    .send((
+                                        Admin::Import {
+                                            issue,
+                                            destination,
+                                            staged,
+                                        },
+                                        tx,
+                                    ))
+                                    .await
+                                    .context("supervisor is stopping")?;
+                                match rx.await.context("supervisor stopped")? {
+                                    Ok(value) => Response::Report(value),
+                                    Err(detail) => Response::Error(detail),
+                                }
+                            }
+                            Err(error) => Response::Error(env.redact(&format!("{error:#}"))),
+                        };
+                        stream.write_all(&serde_json::to_vec(&response)?).await?;
+                        stream.shutdown().await?;
+                        return Ok(());
+                    }
                     Ok(cmd) => {
                         let command = match cmd {
                             Request::Reload => Admin::Reload,
                             Request::Cleanup { issue } => Admin::Cleanup(issue),
                             Request::Control { .. } => unreachable!(),
                             Request::Follow { .. } => unreachable!(),
+                            Request::Import { .. } => unreachable!(),
                         };
                         let (tx, rx) = oneshot::channel();
                         admin
@@ -145,6 +197,30 @@ impl Socket {
         stream.shutdown().await?;
         Ok(())
     }
+}
+
+const IMPORT_LIMIT: u64 = 16 * 1024 * 1024;
+
+async fn stage_import(
+    stream: &mut UnixStream,
+    store: &Store,
+    size: u64,
+) -> Result<tempfile::NamedTempFile> {
+    stage_import_at(stream, &store.evidence_root, size).await
+}
+
+async fn stage_import_at(
+    stream: &mut UnixStream,
+    directory: &Path,
+    size: u64,
+) -> Result<tempfile::NamedTempFile> {
+    ensure!(size <= IMPORT_LIMIT, "import exceeds 16 MiB staging limit");
+    stream.write_all(b"{\"ready\":true}\n").await?;
+    let mut bytes = vec![0u8; usize::try_from(size)?];
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut bytes))
+        .await
+        .context("import upload timed out")??;
+    crate::runtime::maintenance::stage(&bytes[..], directory, IMPORT_LIMIT)
 }
 
 pub(crate) async fn follow(config: &Path, attempt: Uuid, tail: usize, json: bool) -> Result<()> {
@@ -270,6 +346,32 @@ pub async fn cleanup(config: &Path, issue: Uuid) -> Result<Value> {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn import_transfer_stages_binary_and_discards_short_upload() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let (mut server, mut client) = UnixStream::pair()?;
+        let root = dir.path().to_owned();
+        let task = tokio::spawn(async move { stage_import_at(&mut server, &root, 4).await });
+        let mut ack = [0u8; 15];
+        client.read_exact(&mut ack).await?;
+        assert_eq!(&ack, b"{\"ready\":true}\n");
+        client.write_all(&[0, 255, 1, 2]).await?;
+        let staged = task.await??;
+        assert_eq!(std::fs::read(staged.path())?, [0, 255, 1, 2]);
+        drop(staged);
+        let (mut server, mut client) = UnixStream::pair()?;
+        let root = dir.path().to_owned();
+        let task = tokio::spawn(async move { stage_import_at(&mut server, &root, 4).await });
+        client.read_exact(&mut ack).await?;
+        client.write_all(&[1, 2]).await?;
+        drop(client);
+        assert!(task.await?.is_err());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn follow_client_negotiates_and_reads_fake_supervisor_events() -> Result<()> {
