@@ -398,3 +398,160 @@ async fn supervisor_preflight_reads_real_helper_with_fake_engine_frames() -> Res
     }
     Ok(())
 }
+
+// Internal vertical session test. The production socket remains gated; this
+// adapter substitutes a local helper process for Docker's attached exec.
+#[tokio::test]
+async fn journalled_session_disconnect_expires_lease_and_spares_provider() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::sync::{mpsc as async_mpsc, watch};
+    use uuid::Uuid;
+    use verkstad::runtime::shell::{self, Input, ShellBackend};
+    use verkstad::store::Store;
+
+    struct LocalEngine {
+        child: tokio::process::Child,
+        input: tokio::process::ChildStdin,
+        output: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    }
+    impl ShellBackend for LocalEngine {
+        async fn input(&mut self, bytes: Vec<u8>) -> Result<()> {
+            self.input
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({"type":"input","data":STANDARD.encode(bytes)})
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            Ok(())
+        }
+        async fn resize(&mut self, rows: u16, columns: u16) -> Result<()> {
+            self.input
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({"type":"resize","rows":rows,"columns":columns})
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            Ok(())
+        }
+        async fn output(&mut self) -> Result<Option<Vec<u8>>> {
+            loop {
+                let Some(line) = self.output.next_line().await? else {
+                    return Ok(None);
+                };
+                ensure!(line.len() <= 32768, "helper output frame too large");
+                let event: Value = serde_json::from_str(&line)?;
+                match event["event"].as_str() {
+                    Some("challenge") => {
+                        self.input
+                            .write_all(
+                                format!("{}\n", json!({"type":"ack","id":event["id"]})).as_bytes(),
+                            )
+                            .await?
+                    }
+                    Some("output") => {
+                        return Ok(Some(
+                            STANDARD.decode(event["data"].as_str().context("data")?)?,
+                        ));
+                    }
+                    Some("completed") => return Ok(None),
+                    _ => (),
+                }
+            }
+        }
+        async fn cleanup(&mut self) -> Result<()> {
+            // Deliberately keep stdin open and send no CLOSE or ACK: loss of the
+            // viewer must stop renewals even if Docker retains its attach pipe.
+            let status = tokio::time::timeout(Duration::from_secs(15), self.child.wait()).await??;
+            ensure!(
+                status.code() == Some(42),
+                "helper drain unconfirmed: {status}"
+            );
+            Ok(())
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let store = Store::open(&temp.path().join("db"), &temp.path().join("workspaces")).await?;
+    store.record_config("test", "{}").await?;
+    let issue = Uuid::new_v4();
+    let attempt = Uuid::new_v4();
+    let session = Uuid::new_v4();
+    store.transaction(move |db| {
+        db.execute("INSERT INTO issues(id,identifier,url,workflow_id,owner_agent_id,config_revision,state,remote_snapshot_json,workspace_path,created_at_ms,updated_at_ms) VALUES(?,'i','u','wf','agent','test','running','{}','/unused',0,0)", [issue.to_string()])?;
+        db.execute("INSERT INTO attempts(id,issue_id,agent_id,profile_id,config_revision,state,container_name,docker_id,created_at_ms) VALUES(?,?,'a','p','test','running','container','docker-id',0)", rusqlite::params![attempt.to_string(),issue.to_string()])?;
+        db.execute("INSERT INTO shell_sessions(id,attempt_id,container_id,start_generation,exec_id,phase,created_at_ms) VALUES(?,?, 'docker-id','generation','fake-exec','started_unarmed',0)", rusqlite::params![session.to_string(),attempt.to_string()])?;
+        Ok(())
+    }).await?;
+    let confirmed: bool = store.call(move |db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM shell_sessions WHERE id=? AND attempt_id=? AND container_id='docker-id' AND start_generation='generation' AND exec_id='fake-exec' AND phase='started_unarmed')", rusqlite::params![session.to_string(),attempt.to_string()], |r| r.get(0))?)).await?;
+    ensure!(confirmed, "refuse ARM without the recorded session");
+    let mut sentinel = Command::new("sleep").arg("30").spawn()?;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_verkstad-shell-helper"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child.stdin.take().context("helper stdin")?;
+    let output = child.stdout.take().context("helper stdout")?;
+    let armed_at = Instant::now();
+    input
+        .write_all(b"{\"type\":\"arm\",\"rows\":12,\"columns\":40}\n")
+        .await?;
+    let backend = LocalEngine {
+        child,
+        input,
+        output: tokio::io::BufReader::new(output).lines(),
+    };
+    let (viewer, incoming) = async_mpsc::channel(8);
+    let (outgoing, mut output) = async_mpsc::channel(16);
+    let (_turn, running) = watch::channel(true);
+    let task = tokio::spawn(shell::relay(backend, incoming, outgoing, running));
+    let file = temp.path().join("pid");
+    let command = format!(
+        "setsid /bin/sh -c 'echo $$ > {}; exec sleep 30' &\nprintf READY_%s YES\n",
+        file.display()
+    );
+    viewer.send(Input::Bytes(command.into_bytes())).await?;
+    let until = Instant::now() + Duration::from_secs(5);
+    let pid: i32 = loop {
+        if let Ok(contents) = fs::read_to_string(&file)
+            && let Ok(pid) = contents.trim().parse()
+        {
+            break pid;
+        }
+        ensure!(Instant::now() < until, "detached child did not start");
+        tokio::select! { _ = output.recv() => {}, _ = tokio::time::sleep(Duration::from_millis(20)) => {} }
+    };
+    let handle = process::pidfd_open(Pid::from_raw(pid).context("pid")?, PidfdFlags::empty())?;
+    drop(viewer);
+    let outcome = tokio::time::timeout(Duration::from_secs(16), task).await???;
+    ensure!(
+        outcome == shell::End::ViewerClosed,
+        "unexpected relay result"
+    );
+    ensure!(
+        armed_at.elapsed() >= Duration::from_secs(9),
+        "helper exited before lease expiry"
+    );
+    ensure!(
+        matches!(
+            process::pidfd_send_signal(&handle, Signal::CONT),
+            Err(rustix::io::Errno::SRCH)
+        ),
+        "detached child survived"
+    );
+    ensure!(
+        sentinel.try_wait()?.is_none(),
+        "provider sentinel was killed"
+    );
+    let _ = sentinel.kill();
+    let _ = sentinel.wait();
+    store.close().await?;
+    Ok(())
+}

@@ -57,6 +57,9 @@ base64 = "0.22.1"
 
 tempfile = "3"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["process"] }
+
 [lints]
 workspace = true
 
