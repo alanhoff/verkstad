@@ -85,10 +85,10 @@ async fn supervise(
                         }.await.map_err(|e| env.redact(&format!("{e:#}"))),
                         None => Err("Docker inventory is unavailable; recovery refused".into()),
                     },
-                    Admin::Import { issue, operation, destination, staged } => match &coord {
+                    Admin::Import { issue, operation, destination, staged, overwrite } => match &coord {
                         Some(c) => async {
                             let idle = import_inventory_idle(c, issue, now).await?;
-                            crate::operator::imports::publish(store, &cfg.main.storage.workspace_root, issue, &destination, staged, idle, operation).await
+                            crate::operator::imports::publish_with_options(store, &cfg.main.storage.workspace_root, issue, &destination, staged, idle, crate::operator::imports::PublishOptions { operation, overwrite }).await
                         }.await.map_err(|e| env.redact(&format!("{e:#}"))),
                         None => Err("Docker inventory is unavailable; retained import refused".into()),
                     },

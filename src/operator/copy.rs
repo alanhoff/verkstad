@@ -69,11 +69,16 @@ fn read_file(base: &File, path: &Path) -> Result<File> {
 }
 
 /// Copy a regular file from or into a retained tree; destination must be new.
-pub(crate) fn retained(
+#[cfg(test)]
+fn retained(root_path: &Path, issue: Uuid, source: &str, destination: &str) -> Result<Value> {
+    retained_with_options(root_path, issue, source, destination, false)
+}
+pub(crate) fn retained_with_options(
     root_path: &Path,
     issue: Uuid,
     source: &str,
     destination: &str,
+    overwrite: bool,
 ) -> Result<Value> {
     let source_remote = source.starts_with("remote:");
     let dest_remote = destination.starts_with("remote:");
@@ -92,10 +97,27 @@ pub(crate) fn retained(
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         let bytes = io::copy(&mut input, &mut staged)?;
         staged.as_file().sync_all()?;
-        staged
-            .persist_noclobber(destination)
-            .map_err(|e| e.error)
-            .context("publish local destination (must not exist)")?;
+        if overwrite {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::symlink_metadata(destination) {
+                Ok(meta) => ensure!(
+                    meta.is_file() && meta.nlink() == 1,
+                    "overwrite requires a regular file without links"
+                ),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+            staged
+                .persist(destination)
+                .map_err(|e| e.error)
+                .context("publish local regular-file replacement")?;
+        } else {
+            staged
+                .persist_noclobber(destination)
+                .map_err(|e| e.error)
+                .context("publish local destination (must not exist)")?;
+        }
+        File::open(parent)?.sync_all()?;
         Ok(json!({"source":source,"destination":destination,"bytes":bytes}))
     } else {
         use std::os::unix::fs::OpenOptionsExt;
@@ -152,6 +174,47 @@ pub(crate) fn retained(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn retained_export_overwrite_replaces_files_but_not_links_or_directories() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let issue = Uuid::new_v4();
+        let workspace = temp.path().join(issue.to_string());
+        fs::create_dir_all(workspace.join("artifacts"))?;
+        fs::write(workspace.join("artifacts/source"), b"new\0data")?;
+        let target = temp.path().join("target");
+        fs::write(&target, b"old")?;
+        retained_with_options(
+            temp.path(),
+            issue,
+            "remote:/workspace/artifacts/source",
+            target.to_str().unwrap(),
+            true,
+        )?;
+        assert_eq!(fs::read(&target)?, b"new\0data");
+        let outside = temp.path().join("outside");
+        fs::write(&outside, b"safe")?;
+        let link = temp.path().join("link");
+        symlink(&outside, &link)?;
+        let hard = temp.path().join("hard");
+        fs::hard_link(&outside, &hard)?;
+        let dir = temp.path().join("directory");
+        fs::create_dir(&dir)?;
+        for destination in [&link, &hard, &dir] {
+            assert!(
+                retained_with_options(
+                    temp.path(),
+                    issue,
+                    "remote:/workspace/artifacts/source",
+                    destination.to_str().unwrap(),
+                    true
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&outside)?, b"safe");
+        }
+        Ok(())
+    }
 
     #[test]
     fn retained_roundtrip_and_rejected_paths_preserve_destination() -> Result<()> {

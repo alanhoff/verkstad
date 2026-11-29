@@ -46,6 +46,8 @@ enum Request {
         operation: Uuid,
         destination: String,
         size: u64,
+        #[serde(default)]
+        overwrite: bool,
     },
     ImportReceipt {
         operation: Uuid,
@@ -74,6 +76,7 @@ pub(crate) enum Admin {
         operation: Uuid,
         destination: String,
         staged: tempfile::NamedTempFile,
+        overwrite: bool,
     },
 }
 pub(crate) type Commands = mpsc::Sender<(Admin, oneshot::Sender<Result<Value, String>>)>;
@@ -191,6 +194,7 @@ impl Socket {
                         operation,
                         destination,
                         size,
+                        overwrite,
                     }) => {
                         let _permit = live_slots
                             .try_acquire()
@@ -220,6 +224,7 @@ impl Socket {
                                             operation,
                                             destination,
                                             staged,
+                                            overwrite,
                                         },
                                         tx,
                                     ))
@@ -336,6 +341,7 @@ pub(crate) async fn import(
     issue: Uuid,
     source: &Path,
     destination: &str,
+    overwrite: bool,
 ) -> Result<Value> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -373,6 +379,7 @@ pub(crate) async fn import(
         operation,
         destination: destination.to_owned(),
         size: bytes.len() as u64,
+        overwrite,
     })?;
     request.push(b'\n');
     stream.write_all(&request).await?;
@@ -1357,38 +1364,44 @@ mod stream_tests {
         let (admin, mut commands): (Commands, _) = mpsc::channel(4);
         let store_task = store.clone();
         let root_task = root.clone();
-        let (sent, received) = oneshot::channel();
+        let (sent, mut received) = mpsc::channel(2);
         let worker = tokio::spawn(async move {
-            let (command, reply) = commands.recv().await.context("missing admin request")?;
-            let Admin::Import {
-                issue,
-                operation,
-                destination,
-                staged,
-            } = command
-            else {
-                anyhow::bail!("wrong admin request")
-            };
-            let result = crate::operator::imports::publish(
-                &store_task,
-                &root_task,
-                issue,
-                &destination,
-                staged,
-                true,
-                operation,
-            )
-            .await
-            .map_err(|e| format!("{e:#}"));
-            let _ = reply.send(result);
-            let _ = sent.send(operation);
+            for _ in 0..2 {
+                let (command, reply) = commands.recv().await.context("missing admin request")?;
+                let Admin::Import {
+                    issue,
+                    operation,
+                    destination,
+                    staged,
+                    overwrite,
+                } = command
+                else {
+                    anyhow::bail!("wrong admin request")
+                };
+                let result = crate::operator::imports::publish_with_options(
+                    &store_task,
+                    &root_task,
+                    issue,
+                    &destination,
+                    staged,
+                    true,
+                    crate::operator::imports::PublishOptions {
+                        operation,
+                        overwrite,
+                    },
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
+                let _ = reply.send(result);
+                sent.send(operation).await?;
+            }
             Ok::<_, anyhow::Error>(())
         });
         let store_task = store.clone();
         let server = tokio::spawn(async move {
             let env = crate::config::Environment::process();
             let slots = Arc::new(Semaphore::new(8));
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let stream = socket.accept().await?;
                 Socket::serve(stream, &store_task, &admin, &env, &slots).await?;
             }
@@ -1407,10 +1420,43 @@ mod stream_tests {
             "remote:/workspace/artifacts/input",
         ])?;
         cli.execute().await?;
-        let operation = received.await?;
+        let _first = received.recv().await.context("missing first operation")?;
         assert_eq!(fs::read(path.join("artifacts/input"))?, [0, 255, 1, 2]);
+        fs::write(&input, [9, 0, 255])?;
+        let cli = crate::cli::Cli::try_parse_from([
+            "verkstad",
+            "--config",
+            config.to_str().unwrap(),
+            "cp",
+            "--issue",
+            &issue.to_string(),
+            "--overwrite",
+            input.to_str().unwrap(),
+            "remote:/workspace/artifacts/input",
+        ])?;
+        cli.execute().await?;
+        let operation = received
+            .recv()
+            .await
+            .context("missing overwrite operation")?;
+        assert_eq!(fs::read(path.join("artifacts/input"))?, [9, 0, 255]);
         let receipt = receipt(&config, operation).await?;
         assert_eq!(receipt["phase"], "committed");
+        let output = dir.path().join("export");
+        fs::write(&output, b"previous")?;
+        let cli = crate::cli::Cli::try_parse_from([
+            "verkstad",
+            "--config",
+            config.to_str().unwrap(),
+            "cp",
+            "--issue",
+            &issue.to_string(),
+            "--overwrite",
+            "remote:/workspace/artifacts/input",
+            output.to_str().unwrap(),
+        ])?;
+        cli.execute().await?;
+        assert_eq!(fs::read(&output)?, [9, 0, 255]);
         worker.await??;
         server.await??;
         store.close().await?;
@@ -1428,6 +1474,7 @@ mod stream_tests {
         fs::create_dir_all(path.join("artifacts"))?;
         let workspace = path.to_string_lossy().to_string();
         store.transaction(move |tx| { tx.execute("INSERT INTO issues(id,identifier,url,workflow_id,owner_agent_id,config_revision,state,remote_snapshot_json,workspace_path,created_at_ms,updated_at_ms) VALUES(?,'fixture','url','wf','agent','test','waiting','{}',?,0,0)", rusqlite::params![issue.to_string(),workspace])?; Ok(()) }).await?;
+        fs::write(path.join("artifacts/x"), b"original")?;
         for commit in [false, true] {
             let (server, mut client) = UnixStream::pair()?;
             let (sender, mut receiver) = mpsc::channel(2);
@@ -1448,6 +1495,7 @@ mod stream_tests {
                 operation,
                 destination: "remote:/workspace/artifacts/x".into(),
                 size: 3,
+                overwrite: true,
             };
             client.write_all(&serde_json::to_vec(&request)?).await?;
             client.write_all(b"\n").await?;
@@ -1470,19 +1518,23 @@ mod stream_tests {
                     operation: received,
                     destination,
                     staged,
+                    overwrite,
                 } = command
                 else {
                     anyhow::bail!("wrong command")
                 };
                 assert_eq!(received, operation);
-                let result = crate::operator::imports::publish(
+                let result = crate::operator::imports::publish_with_options(
                     &store,
                     &root,
                     issue,
                     &destination,
                     staged,
                     true,
-                    operation,
+                    crate::operator::imports::PublishOptions {
+                        operation,
+                        overwrite,
+                    },
                 )
                 .await
                 .map_err(|e| format!("{e:#}"));
@@ -1513,7 +1565,7 @@ mod stream_tests {
                 receipt_task.await??;
                 assert_eq!(fs::read(path.join("artifacts/x"))?, b"abc");
             } else {
-                assert!(!path.join("artifacts/x").exists());
+                assert_eq!(fs::read(path.join("artifacts/x"))?, b"original");
             }
             let _ = task.await?;
             assert!(receiver.try_recv().is_err());

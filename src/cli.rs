@@ -229,20 +229,29 @@ impl Cli {
             } => {
                 anyhow::ensure!(turn.is_none(), "live turn copy is not yet available");
                 anyhow::ensure!(!recursive, "recursive copy is not yet available");
-                anyhow::ensure!(
-                    !overwrite,
-                    "overwrite is not yet available; choose a fresh destination"
-                );
                 let issue = crate::operator::resolve_issue(
                     config_path,
                     issue.as_deref().context("issue is required")?,
                 )
                 .await?;
                 let report = if source.starts_with("remote:") {
-                    crate::operator::retained_copy(config_path, issue, source, destination).await?
+                    crate::operator::retained_copy(
+                        config_path,
+                        issue,
+                        source,
+                        destination,
+                        *overwrite,
+                    )
+                    .await?
                 } else {
-                    crate::control::import(config_path, issue, Path::new(source), destination)
-                        .await?
+                    crate::control::import(
+                        config_path,
+                        issue,
+                        Path::new(source),
+                        destination,
+                        *overwrite,
+                    )
+                    .await?
                 };
                 return self.output(&format!("Copied {} bytes", report["bytes"]), report);
             }

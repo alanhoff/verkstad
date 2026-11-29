@@ -34,16 +34,51 @@ fn temp_name(operation: Uuid) -> String {
     format!(".verkstad-copy-{operation}")
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PublishOptions {
+    pub operation: Uuid,
+    pub overwrite: bool,
+}
+
 /// Called only by the serialized supervisor after verified inventory shows no issue containers.
+#[cfg(test)]
 pub(crate) async fn publish(
+    store: &Store,
+    root_path: &Path,
+    issue: Uuid,
+    destination: &str,
+    staged: tempfile::NamedTempFile,
+    inventory_idle: bool,
+    operation: Uuid,
+) -> Result<Value> {
+    publish_with_options(
+        store,
+        root_path,
+        issue,
+        destination,
+        staged,
+        inventory_idle,
+        PublishOptions {
+            operation,
+            overwrite: false,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn publish_with_options(
     store: &Store,
     root_path: &Path,
     issue: Uuid,
     destination: &str,
     mut staged: tempfile::NamedTempFile,
     inventory_idle: bool,
-    operation: Uuid,
+    options: PublishOptions,
 ) -> Result<Value> {
+    let PublishOptions {
+        operation,
+        overwrite,
+    } = options;
     let now = chrono::Utc::now().timestamp_millis();
     ensure!(inventory_idle, "workspace inventory is not confirmed idle");
     remote_path(destination)?;
@@ -83,7 +118,16 @@ pub(crate) async fn publish(
             ensure!(changed == 1, "import journal changed");
             Ok(())
         }).await?;
-        unix::renameat_with(&dir, tmp.as_str(), &dir, &leaf, RenameFlags::NOREPLACE).context("publish destination (must not exist)")?;
+        if overwrite {
+            match unix::statat(&dir, &leaf, unix::AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => ensure!(unix::FileType::from_raw_mode(stat.st_mode) == unix::FileType::RegularFile && stat.st_nlink == 1, "overwrite requires a regular file without links"),
+                Err(rustix::io::Errno::NOENT) => (),
+                Err(error) => return Err(error.into()),
+            }
+            unix::renameat(&dir, tmp.as_str(), &dir, &leaf).context("publish regular-file replacement")?;
+        } else {
+            unix::renameat_with(&dir, tmp.as_str(), &dir, &leaf, RenameFlags::NOREPLACE).context("publish destination (must not exist)")?;
+        }
         dir.sync_all()?;
         finish(store, issue, operation, "committed").await?;
         Ok::<_, anyhow::Error>(json!({"operation_id":operation,"issue_id":issue,"destination":dest,"bytes":bytes,"sha256":digest}))
@@ -200,6 +244,59 @@ mod tests {
 
     fn staged(store: &Store, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
         maintenance::stage(bytes, &store.evidence_root, 1024)
+    }
+
+    #[tokio::test]
+    async fn overwrite_replaces_regular_files_and_rejects_links_and_directories() -> Result<()> {
+        let (tmp, store, root, issue) = fixture().await?;
+        let artifacts = root.join(issue.to_string()).join("artifacts");
+        fs::write(artifacts.join("file"), b"old")?;
+        publish_with_options(
+            &store,
+            &root,
+            issue,
+            "remote:/workspace/artifacts/file",
+            staged(&store, b"new\0bytes")?,
+            true,
+            PublishOptions {
+                operation: Uuid::new_v4(),
+                overwrite: true,
+            },
+        )
+        .await?;
+        assert_eq!(fs::read(artifacts.join("file"))?, b"new\0bytes");
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, b"safe")?;
+        symlink(&outside, artifacts.join("link"))?;
+        fs::hard_link(&outside, artifacts.join("hard"))?;
+        fs::create_dir(artifacts.join("directory"))?;
+        for name in ["link", "hard", "directory"] {
+            let destination = format!("remote:/workspace/artifacts/{name}");
+            assert!(
+                publish_with_options(
+                    &store,
+                    &root,
+                    issue,
+                    &destination,
+                    staged(&store, b"attack")?,
+                    true,
+                    PublishOptions {
+                        operation: Uuid::new_v4(),
+                        overwrite: true
+                    }
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(fs::read(&outside)?, b"safe");
+        }
+        assert!(
+            !store
+                .call(move |db| maintenance::reserved(db, issue))
+                .await?
+        );
+        store.close().await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -372,6 +469,65 @@ mod tests {
                     .exists(),
                 committed
             );
+        }
+        store.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overwrite_recovery_distinguishes_before_and_after_atomic_rename() -> Result<()> {
+        let (tmp, mut store, root, issue) = fixture().await?;
+        for committed in [false, true] {
+            let op = Uuid::new_v4();
+            let destination = format!("remote:/workspace/artifacts/{op}");
+            let (dir, leaf) = parent(&root, issue, &destination)?;
+            fs::write(
+                root.join(issue.to_string())
+                    .join("artifacts")
+                    .join(op.to_string()),
+                b"old",
+            )?;
+            let name = temp_name(op);
+            let file = File::from(unix::openat(
+                &dir,
+                name.as_str(),
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            let meta = file.metadata()?;
+            let dev = i64::try_from(meta.dev())?;
+            let ino = i64::try_from(meta.ino())?;
+            let saved = destination.clone();
+            store.transaction(move |tx| { maintenance::reserve(tx,issue,op,1)?; tx.execute("INSERT INTO workspace_imports(operation_id,issue_id,destination,phase,device,inode,bytes,digest,created_at_ms) VALUES(?,?,?,'prepared',?,?,0,'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',1)",rusqlite::params![op.to_string(),issue.to_string(),saved,dev,ino])?; Ok(()) }).await?;
+            if committed {
+                unix::renameat(&dir, name.as_str(), &dir, &leaf)?;
+            }
+            store.close().await?;
+            store = Store::open(&tmp.path().join("db.sqlite"), &root).await?;
+            recover_one(&store, &root, issue, op).await?;
+            let data = fs::read(
+                root.join(issue.to_string())
+                    .join("artifacts")
+                    .join(op.to_string()),
+            )?;
+            assert_eq!(
+                data,
+                if committed {
+                    b"".as_slice()
+                } else {
+                    b"old".as_slice()
+                }
+            );
+            let phase: String = store
+                .call(move |db| {
+                    Ok(db.query_row(
+                        "SELECT phase FROM workspace_imports WHERE operation_id=?",
+                        [op.to_string()],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await?;
+            assert_eq!(phase, if committed { "committed" } else { "aborted" });
         }
         store.close().await?;
         Ok(())

@@ -219,6 +219,7 @@ pub(crate) async fn retained_copy(
     issue: Uuid,
     source: &str,
     destination: &str,
+    overwrite: bool,
 ) -> Result<Value> {
     let (cfg, store) = inspection(path).await?;
     let id = issue.to_string();
@@ -237,7 +238,13 @@ pub(crate) async fn retained_copy(
         Path::new(&registered) == expected,
         "workspace path does not match issue registration"
     );
-    copy::retained(&cfg.main.storage.workspace_root, issue, source, destination)
+    copy::retained_with_options(
+        &cfg.main.storage.workspace_root,
+        issue,
+        source,
+        destination,
+        overwrite,
+    )
 }
 
 /// The files `finish` retains for each turn.
