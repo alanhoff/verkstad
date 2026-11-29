@@ -1,5 +1,8 @@
 //! Journalled publication of an idle issue's staged regular file.
-use super::copy::{RESOLVE, remote_path, root};
+use super::{
+    copy::{RESOLVE, remote_path, root},
+    tree,
+};
 use crate::{runtime::maintenance, store::Store};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{self as unix, Mode, OFlags, RenameFlags};
@@ -8,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
 };
 use uuid::Uuid;
@@ -38,6 +41,7 @@ fn temp_name(operation: Uuid) -> String {
 pub(crate) struct PublishOptions {
     pub operation: Uuid,
     pub overwrite: bool,
+    pub recursive: bool,
 }
 
 /// Called only by the serialized supervisor after verified inventory shows no issue containers.
@@ -61,6 +65,7 @@ pub(crate) async fn publish(
         PublishOptions {
             operation,
             overwrite: false,
+            recursive: false,
         },
     )
     .await
@@ -78,9 +83,23 @@ pub(crate) async fn publish_with_options(
     let PublishOptions {
         operation,
         overwrite,
+        recursive,
     } = options;
     let now = chrono::Utc::now().timestamp_millis();
     ensure!(inventory_idle, "workspace inventory is not confirmed idle");
+    ensure!(
+        !(recursive && overwrite),
+        "recursive overwrite is not supported"
+    );
+    let tree_data = if recursive {
+        staged.as_file_mut().seek(SeekFrom::Start(0))?;
+        let mut data = Vec::new();
+        staged.as_file_mut().read_to_end(&mut data)?;
+        let parsed = tree::validate(&data)?;
+        Some((data, parsed))
+    } else {
+        None
+    };
     remote_path(destination)?;
     let _ = parent(root_path, issue, destination)?;
     let root_owned = root_path.to_owned();
@@ -94,23 +113,28 @@ pub(crate) async fn publish_with_options(
         let registered: String = tx.query_row("SELECT workspace_path FROM issues WHERE id=?", [issue.to_string()], |r| r.get(0))?;
         ensure!(registered == expected, "workspace path differs from registration");
         maintenance::reserve(tx, issue, operation, now)?;
-        tx.execute("INSERT INTO workspace_imports(operation_id,issue_id,destination,phase,created_at_ms) VALUES(?,?,?,'preparing',?)", rusqlite::params![operation.to_string(),issue.to_string(),dest_for_db,now])?;
+        tx.execute("INSERT INTO workspace_imports(operation_id,issue_id,destination,phase,created_at_ms,kind) VALUES(?,?,?,'preparing',?,?)", rusqlite::params![operation.to_string(),issue.to_string(),dest_for_db,now,if recursive {"tree"} else {"file"}])?;
         Ok(())
     }).await?;
     let result = async {
         let (dir, leaf) = parent(&root_owned, issue, &dest)?;
         let tmp = temp_name(operation);
-        let mut output = File::from(unix::openat(&dir, tmp.as_str(), OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR)?);
-        staged.as_file_mut().seek(SeekFrom::Start(0))?;
-        let bytes = io::copy(staged.as_file_mut(), &mut output)?;
-        output.sync_all()?;
-        dir.sync_all()?;
-        let meta = output.metadata()?;
+        let (bytes,meta,data) = if let Some((archive,tree)) = &tree_data {
+            unix::mkdirat(&dir,tmp.as_str(),Mode::RUSR|Mode::WUSR|Mode::XUSR)?;
+            let stage=File::from(unix::openat2(&dir,tmp.as_str(),OFlags::RDONLY|OFlags::DIRECTORY|OFlags::CLOEXEC,Mode::empty(),RESOLVE)?);
+            tree::materialize(&stage,tree)?;
+            ensure!(tree::scan(&stage)? == *archive,"staged tree differs from archive");
+            dir.sync_all()?;
+            (archive.len() as u64,stage.metadata()?,archive.clone())
+        } else {
+            let mut output=File::from(unix::openat(&dir,tmp.as_str(),OFlags::WRONLY|OFlags::CREATE|OFlags::EXCL|OFlags::NOFOLLOW|OFlags::CLOEXEC,Mode::RUSR|Mode::WUSR)?);
+            staged.as_file_mut().seek(SeekFrom::Start(0))?;
+            let bytes=io::copy(staged.as_file_mut(),&mut output)?; output.sync_all()?; dir.sync_all()?;
+            let meta=output.metadata()?; staged.as_file_mut().seek(SeekFrom::Start(0))?;
+            let mut data=Vec::new(); staged.as_file_mut().read_to_end(&mut data)?; (bytes,meta,data)
+        };
         let device = i64::try_from(meta.dev())?;
         let inode = i64::try_from(meta.ino())?;
-        staged.as_file_mut().seek(SeekFrom::Start(0))?;
-        let mut data = Vec::new();
-        staged.as_file_mut().read_to_end(&mut data)?;
         let digest = hex::encode(Sha256::digest(&data));
         let digest_db = digest.clone();
         store.transaction(move |tx| {
@@ -156,7 +180,16 @@ pub(crate) async fn recover_one(
 ) -> Result<()> {
     let reserved = store.call(move |db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM workspace_reservations WHERE issue_id=? AND operation_id=?)", rusqlite::params![issue.to_string(),operation.to_string()], |r| r.get::<_,bool>(0))?)).await?;
     ensure!(reserved, "import reservation is missing");
-    let (destination, phase, device, inode, bytes, digest): (String,String,Option<i64>,Option<i64>,Option<i64>,Option<String>) = store.call(move |db| Ok(db.query_row("SELECT destination,phase,device,inode,bytes,digest FROM workspace_imports WHERE issue_id=? AND operation_id=?", rusqlite::params![issue.to_string(),operation.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?)).await?;
+    type ImportRecord = (
+        String,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        String,
+    );
+    let (destination, phase, device, inode, bytes, digest, kind): ImportRecord = store.call(move |db| Ok(db.query_row("SELECT destination,phase,device,inode,bytes,digest,kind FROM workspace_imports WHERE issue_id=? AND operation_id=?", rusqlite::params![issue.to_string(),operation.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?)).await?;
     let (dir, leaf) = parent(root_path, issue, &destination)?;
     let temp = temp_name(operation);
     let stat = |name: &std::ffi::OsStr| -> Result<Option<unix::Stat>> {
@@ -178,9 +211,44 @@ pub(crate) async fn recover_one(
     let matches = |s: &unix::Stat| -> bool {
         Some(s.st_dev as i64) == device
             && Some(s.st_ino as i64) == inode
-            && s.st_nlink == 1
-            && unix::FileType::from_raw_mode(s.st_mode) == unix::FileType::RegularFile
+            && if kind == "tree" {
+                unix::FileType::from_raw_mode(s.st_mode) == unix::FileType::Directory
+            } else {
+                s.st_nlink == 1
+                    && unix::FileType::from_raw_mode(s.st_mode) == unix::FileType::RegularFile
+            }
     };
+    if kind == "tree" {
+        let verify = |name: &std::ffi::OsStr| -> Result<()> {
+            let fd = File::from(unix::openat2(
+                &dir,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                RESOLVE,
+            )?);
+            let data = tree::scan(&fd)?;
+            ensure!(
+                Some(i64::try_from(data.len())?) == bytes
+                    && Some(hex::encode(Sha256::digest(&data))) == digest,
+                "recovered tree differs; reservation retained"
+            );
+            Ok(())
+        };
+        if stat(&leaf)?.as_ref().is_some_and(matches) {
+            verify(&leaf)?;
+            dir.sync_all()?;
+            return finish(store, issue, operation, "committed").await;
+        }
+        if tmp.as_ref().is_some_and(matches) {
+            verify(std::ffi::OsStr::new(&temp))?;
+            std::fs::remove_dir_all(format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), temp))?;
+            dir.sync_all()?;
+            return finish(store, issue, operation, "aborted").await;
+        }
+        anyhow::bail!("ambiguous tree import outcome; reservation retained")
+    }
+    ensure!(kind == "file", "invalid import kind");
     if stat(&leaf)?.as_ref().is_some_and(matches) {
         let mut file = File::from(unix::openat2(
             &dir,
@@ -261,6 +329,7 @@ mod tests {
             PublishOptions {
                 operation: Uuid::new_v4(),
                 overwrite: true,
+                recursive: false,
             },
         )
         .await?;
@@ -282,7 +351,8 @@ mod tests {
                     true,
                     PublishOptions {
                         operation: Uuid::new_v4(),
-                        overwrite: true
+                        overwrite: true,
+                        recursive: false,
                     }
                 )
                 .await
@@ -414,6 +484,110 @@ mod tests {
                 .call(move |db| maintenance::reserved(db, issue))
                 .await?
         );
+        store.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recursive_import_rejects_existing_destination_and_invalid_archive() -> Result<()> {
+        let (tmp, store, root, issue) = fixture().await?;
+        let source = tmp.path().join("source");
+        fs::create_dir_all(source.join("nested"))?;
+        fs::write(source.join("nested/file"), b"new")?;
+        let archive = tree::scan_source(&source)?;
+        let destination = "remote:/workspace/artifacts/existing";
+        let existing = root.join(issue.to_string()).join("artifacts/existing");
+        fs::create_dir(&existing)?;
+        fs::write(existing.join("sentinel"), b"old")?;
+        for data in [
+            archive.as_slice(),
+            br#"{"version":1,"entries":[{"path":"../escape","kind":"file","data":""}]}"#,
+        ] {
+            let upload = maintenance::stage(data, &store.evidence_root, 16 * 1024 * 1024)?;
+            assert!(
+                publish_with_options(
+                    &store,
+                    &root,
+                    issue,
+                    destination,
+                    upload,
+                    true,
+                    PublishOptions {
+                        operation: Uuid::new_v4(),
+                        overwrite: false,
+                        recursive: true
+                    }
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(fs::read(existing.join("sentinel"))?, b"old");
+            assert!(
+                !store
+                    .call(move |db| maintenance::reserved(db, issue))
+                    .await?
+            );
+        }
+        store.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tree_recovery_before_and_after_publication() -> Result<()> {
+        let (tmp, mut store, root, issue) = fixture().await?;
+        for committed in [false, true] {
+            let op = Uuid::new_v4();
+            let dest = format!("remote:/workspace/artifacts/{op}");
+            let (dir, leaf) = parent(&root, issue, &dest)?;
+            let temp = temp_name(op);
+            unix::mkdirat(&dir, temp.as_str(), Mode::RUSR | Mode::WUSR | Mode::XUSR)?;
+            let stage = File::from(unix::openat2(
+                &dir,
+                temp.as_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY,
+                Mode::empty(),
+                RESOLVE,
+            )?);
+            fs::create_dir_all(format!("/proc/self/fd/{}/sub", stage.as_raw_fd()))?;
+            fs::write(
+                format!("/proc/self/fd/{}/sub/file", stage.as_raw_fd()),
+                [0, 255, 1],
+            )?;
+            let data = tree::scan(&stage)?;
+            let meta = stage.metadata()?;
+            let dev = i64::try_from(meta.dev())?;
+            let ino = i64::try_from(meta.ino())?;
+            let bytes = i64::try_from(data.len())?;
+            let digest = hex::encode(Sha256::digest(&data));
+            store.transaction(move |tx| {
+                maintenance::reserve(tx, issue, op, 1)?;
+                tx.execute("INSERT INTO workspace_imports(operation_id,issue_id,destination,phase,device,inode,bytes,digest,created_at_ms,kind) VALUES(?,?,?,'prepared',?,?,?,?,1,'tree')", rusqlite::params![op.to_string(),issue.to_string(),dest,dev,ino,bytes,digest])?;
+                Ok(())
+            }).await?;
+            if committed {
+                unix::renameat_with(&dir, temp.as_str(), &dir, &leaf, RenameFlags::NOREPLACE)?;
+            }
+            store.close().await?;
+            store = Store::open(&tmp.path().join("db.sqlite"), &root).await?;
+            recover_one(&store, &root, issue, op).await?;
+            let phase: String = store
+                .call(move |db| {
+                    Ok(db.query_row(
+                        "SELECT phase FROM workspace_imports WHERE operation_id=?",
+                        [op.to_string()],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await?;
+            assert_eq!(phase, if committed { "committed" } else { "aborted" });
+            assert_eq!(
+                root.join(issue.to_string())
+                    .join("artifacts")
+                    .join(op.to_string())
+                    .exists(),
+                committed
+            );
+        }
         store.close().await?;
         Ok(())
     }

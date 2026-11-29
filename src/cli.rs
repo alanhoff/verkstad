@@ -228,13 +228,17 @@ impl Cli {
                 destination,
             } => {
                 anyhow::ensure!(turn.is_none(), "live turn copy is not yet available");
-                anyhow::ensure!(!recursive, "recursive copy is not yet available");
+                anyhow::ensure!(
+                    !(*recursive && *overwrite),
+                    "recursive overwrite is not supported"
+                );
                 let issue = crate::operator::resolve_issue(
                     config_path,
                     issue.as_deref().context("issue is required")?,
                 )
                 .await?;
                 let report = if source.starts_with("remote:") {
+                    anyhow::ensure!(!recursive, "recursive retained export is not yet available");
                     crate::operator::retained_copy(
                         config_path,
                         issue,
@@ -250,10 +254,16 @@ impl Cli {
                         Path::new(source),
                         destination,
                         *overwrite,
+                        *recursive,
                     )
                     .await?
                 };
-                return self.output(&format!("Copied {} bytes", report["bytes"]), report);
+                let description = if *recursive {
+                    format!("Copied directory ({} encoded bytes)", report["bytes"])
+                } else {
+                    format!("Copied {} bytes", report["bytes"])
+                };
+                return self.output(&description, report);
             }
             Command::CpReceipt { operation } => {
                 let report = crate::control::receipt(config_path, *operation).await?;

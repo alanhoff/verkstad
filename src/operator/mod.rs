@@ -2,6 +2,7 @@
 mod cleanup;
 mod copy;
 pub(crate) mod imports;
+pub(crate) mod tree;
 pub use cleanup::{cleanup, maintain};
 
 use crate::{

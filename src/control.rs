@@ -48,6 +48,8 @@ enum Request {
         size: u64,
         #[serde(default)]
         overwrite: bool,
+        #[serde(default)]
+        recursive: bool,
     },
     ImportReceipt {
         operation: Uuid,
@@ -77,6 +79,7 @@ pub(crate) enum Admin {
         destination: String,
         staged: tempfile::NamedTempFile,
         overwrite: bool,
+        recursive: bool,
     },
 }
 pub(crate) type Commands = mpsc::Sender<(Admin, oneshot::Sender<Result<Value, String>>)>;
@@ -195,6 +198,7 @@ impl Socket {
                         destination,
                         size,
                         overwrite,
+                        recursive,
                     }) => {
                         let _permit = live_slots
                             .try_acquire()
@@ -225,6 +229,7 @@ impl Socket {
                                             destination,
                                             staged,
                                             overwrite,
+                                            recursive,
                                         },
                                         tx,
                                     ))
@@ -309,9 +314,9 @@ pub(crate) async fn import_receipt(store: &Store, operation: Uuid) -> Result<Val
                 let relative = destination.strip_prefix("remote:/workspace/").map(Path::new);
                 let temporary = relative.and_then(Path::parent).map(|parent| Path::new(&workspace).join(parent).join(format!(".verkstad-copy-{operation}")));
                 let recovery = match phase.as_str() {
-                    "preparing" => format!("If still preparing after a restart, inspect {} after confirming no writers. If it is this operation's incomplete temporary file, remove it, then run verkstad cp-recover {operation}. Keep the reservation until recovery succeeds.", temporary.as_ref().map(|p|p.display().to_string()).unwrap_or_else(|| "the journalled temporary path".into())),
+                    "preparing" => format!("If still preparing after a restart, inspect {} after confirming no writers. If it is this operation's incomplete temporary file or directory, remove it, then run verkstad cp-recover {operation}. Keep the reservation until recovery succeeds.", temporary.as_ref().map(|p|p.display().to_string()).unwrap_or_else(|| "the journalled temporary path".into())),
                     "prepared" => format!("Run verkstad cp-recover {operation} to retry reconciliation while the supervisor verifies the workspace is idle. Keep the reservation until recovery succeeds."),
-                    "committed" => "The file was committed; the receipt records its destination and digest.".to_owned(),
+                    "committed" => "The import was committed; the receipt records its destination and digest.".to_owned(),
                     "aborted" => "The operation was aborted without replacing a destination.".to_owned(),
                     _ => "Unknown journal state; keep the reservation and inspect the supervisor logs.".to_owned(),
                 };
@@ -342,6 +347,7 @@ pub(crate) async fn import(
     source: &Path,
     destination: &str,
     overwrite: bool,
+    recursive: bool,
 ) -> Result<Value> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -349,20 +355,28 @@ pub(crate) async fn import(
         destination.starts_with("remote:"),
         "destination must start with remote:"
     );
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(source)
-        .context("open local source")?;
-    let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && meta.nlink() == 1,
-        "source must be a regular file without links"
-    );
-    let mut bytes = Vec::new();
-    std::io::Read::by_ref(&mut file)
-        .take(IMPORT_LIMIT + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = if recursive {
+        ensure!(!overwrite, "recursive overwrite is not supported");
+        crate::operator::tree::scan_source(source)?
+    } else {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
+            .open(source)
+            .context("open local source")?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "source must be a regular file without links"
+        );
+        let mut bytes = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(IMPORT_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        bytes
+    };
     ensure!(
         bytes.len() as u64 <= IMPORT_LIMIT,
         "import exceeds 16 MiB staging limit"
@@ -380,6 +394,7 @@ pub(crate) async fn import(
         destination: destination.to_owned(),
         size: bytes.len() as u64,
         overwrite,
+        recursive,
     })?;
     request.push(b'\n');
     stream.write_all(&request).await?;
@@ -1366,7 +1381,7 @@ mod stream_tests {
         let root_task = root.clone();
         let (sent, mut received) = mpsc::channel(2);
         let worker = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (command, reply) = commands.recv().await.context("missing admin request")?;
                 let Admin::Import {
                     issue,
@@ -1374,6 +1389,7 @@ mod stream_tests {
                     destination,
                     staged,
                     overwrite,
+                    recursive,
                 } = command
                 else {
                     anyhow::bail!("wrong admin request")
@@ -1388,6 +1404,7 @@ mod stream_tests {
                     crate::operator::imports::PublishOptions {
                         operation,
                         overwrite,
+                        recursive,
                     },
                 )
                 .await
@@ -1401,7 +1418,7 @@ mod stream_tests {
         let server = tokio::spawn(async move {
             let env = crate::config::Environment::process();
             let slots = Arc::new(Semaphore::new(8));
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let stream = socket.accept().await?;
                 Socket::serve(stream, &store_task, &admin, &env, &slots).await?;
             }
@@ -1457,6 +1474,27 @@ mod stream_tests {
         ])?;
         cli.execute().await?;
         assert_eq!(fs::read(&output)?, [9, 0, 255]);
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(tree.join("nested/empty"))?;
+        fs::write(tree.join("nested/data"), [0, 255, 4])?;
+        let cli = crate::cli::Cli::try_parse_from([
+            "verkstad",
+            "--config",
+            config.to_str().unwrap(),
+            "cp",
+            "--issue",
+            &issue.to_string(),
+            "-r",
+            tree.to_str().unwrap(),
+            "remote:/workspace/artifacts/tree",
+        ])?;
+        cli.execute().await?;
+        received.recv().await.context("missing tree operation")?;
+        assert_eq!(
+            fs::read(path.join("artifacts/tree/nested/data"))?,
+            [0, 255, 4]
+        );
+        assert!(path.join("artifacts/tree/nested/empty").is_dir());
         worker.await??;
         server.await??;
         store.close().await?;
@@ -1475,7 +1513,7 @@ mod stream_tests {
         let workspace = path.to_string_lossy().to_string();
         store.transaction(move |tx| { tx.execute("INSERT INTO issues(id,identifier,url,workflow_id,owner_agent_id,config_revision,state,remote_snapshot_json,workspace_path,created_at_ms,updated_at_ms) VALUES(?,'fixture','url','wf','agent','test','waiting','{}',?,0,0)", rusqlite::params![issue.to_string(),workspace])?; Ok(()) }).await?;
         fs::write(path.join("artifacts/x"), b"original")?;
-        for commit in [false, true] {
+        for (commit, recursive) in [(false, false), (false, true), (true, false)] {
             let (server, mut client) = UnixStream::pair()?;
             let (sender, mut receiver) = mpsc::channel(2);
             let store_task = store.clone();
@@ -1495,7 +1533,8 @@ mod stream_tests {
                 operation,
                 destination: "remote:/workspace/artifacts/x".into(),
                 size: 3,
-                overwrite: true,
+                overwrite: !recursive,
+                recursive,
             };
             client.write_all(&serde_json::to_vec(&request)?).await?;
             client.write_all(b"\n").await?;
@@ -1519,6 +1558,7 @@ mod stream_tests {
                     destination,
                     staged,
                     overwrite,
+                    recursive,
                 } = command
                 else {
                     anyhow::bail!("wrong command")
@@ -1534,6 +1574,7 @@ mod stream_tests {
                     crate::operator::imports::PublishOptions {
                         operation,
                         overwrite,
+                        recursive,
                     },
                 )
                 .await
