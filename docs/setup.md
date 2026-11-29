@@ -203,6 +203,15 @@ Each profile has a separate login at `<database-path>.profiles/<profile-id>/auth
 
 Add `--json` for machine-readable output. Under `roles` in any file listed in `roles_files`, each agent has an ID, profile, description, system instructions file, skills and MCP servers. Assign an agent to own a workflow with the workflow's `orchestrator` field. An agent can own one run and take ordinary turns in another. Both providers add the instructions file to their built-in instructions: Codex as developer instructions and Claude at the end of its system prompt.
 
+Set `model`, `reasoning` or both on an agent to override the corresponding profile defaults for that agent's turns. Omit a field or set it to `null` to inherit that profile setting. For example, add these fields to the Claude-backed code agent in `agents/core.yaml`.
+
+```yaml
+roles:
+  code-agent:
+    model: sonnet
+    reasoning: high
+```
+
 The default `storage.retain_workspaces: true` requires an explicit cleanup. Set it to `false` to reclaim a done or cancelled issue's caches automatically. Both paths keep the repositories, artifacts, scratchpad, session archives and each turn's retained output.
 
 ## Give agents MCP servers

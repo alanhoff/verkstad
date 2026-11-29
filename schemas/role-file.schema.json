@@ -54,8 +54,22 @@
             "type": "string"
           }
         },
+        "model": {
+          "description": "Model override for this agent. Omission or null inherits the profile setting.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "profile": {
           "type": "string"
+        },
+        "reasoning": {
+          "description": "Reasoning effort override for this agent. Omission or null inherits the profile setting.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "skills": {
           "type": "array",
