@@ -36,6 +36,147 @@ async fn inspection(path: &Path) -> Result<(LoadedConfig, Store)> {
     Ok((cfg, reader))
 }
 
+fn resolve_issue_in(db: &Connection, reference: &str) -> Result<Uuid> {
+    let candidates = rows(
+        db,
+        "SELECT id,workflow_id FROM issues WHERE id=? OR identifier=? OR url=? ORDER BY workflow_id,id",
+        &[reference, reference, reference],
+    )?;
+    ensure!(!candidates.is_empty(), "unknown issue {reference}");
+    ensure!(
+        candidates.len() == 1,
+        "ambiguous issue {reference}: {}",
+        candidates
+            .iter()
+            .map(|row| format!(
+                "{} ({})",
+                row["id"].as_str().unwrap_or(""),
+                row["workflow_id"].as_str().unwrap_or("")
+            ))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(candidates[0]["id"]
+        .as_str()
+        .context("missing issue ID")?
+        .parse()?)
+}
+
+pub(crate) async fn resolve_issue(path: &Path, reference: &str) -> Result<Uuid> {
+    let (_, store) = inspection(path).await?;
+    let reference = reference.to_owned();
+    let result = store.call(move |db| resolve_issue_in(db, &reference)).await;
+    store.close().await?;
+    result
+}
+
+fn resolve_turn_in(db: &Connection, reference: &str) -> Result<Uuid> {
+    let normalized = reference.to_ascii_lowercase();
+    ensure!(
+        normalized.len() >= 8
+            && normalized
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == '-'),
+        "turn ID must be a UUID or a prefix of at least eight hexadecimal digits"
+    );
+    let candidates = rows(
+        db,
+        "SELECT id FROM attempts WHERE id LIKE ? ORDER BY id",
+        &[&format!("{normalized}%")],
+    )?;
+    ensure!(!candidates.is_empty(), "unknown turn {reference}");
+    ensure!(
+        candidates.len() == 1,
+        "ambiguous turn {reference}: {}",
+        candidates
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(candidates[0]["id"]
+        .as_str()
+        .context("missing turn ID")?
+        .parse()?)
+}
+
+pub(crate) async fn resolve_turn(path: &Path, reference: &str) -> Result<Uuid> {
+    let (_, store) = inspection(path).await?;
+    let reference = reference.to_owned();
+    let result = store.call(move |db| resolve_turn_in(db, &reference)).await;
+    store.close().await?;
+    result
+}
+
+pub(crate) async fn turns(
+    path: &Path,
+    env: &Environment,
+    issue: Uuid,
+    state: Option<String>,
+    limit: u32,
+    before: Option<Uuid>,
+) -> Result<Value> {
+    ensure!(
+        limit > 0 && limit <= 1000,
+        "limit must be between 1 and 1000"
+    );
+    let (cfg, store) = inspection(path).await?;
+    let mut report = store
+        .call(move |db| turns_in(db, issue, state.as_deref(), limit, before))
+        .await?;
+    env.redact_document(&mut report, &cfg);
+    store.close().await?;
+    Ok(report)
+}
+
+fn turns_in(
+    db: &Connection,
+    issue: Uuid,
+    state: Option<&str>,
+    limit: u32,
+    before: Option<Uuid>,
+) -> Result<Value> {
+    let issue = issue.to_string();
+    let cursor = if let Some(before) = before {
+        let mut found = rows(
+            db,
+            "SELECT created_at_ms,id FROM attempts WHERE issue_id=? AND id=?",
+            &[&issue, &before.to_string()],
+        )?;
+        Some(
+            found
+                .pop()
+                .context("pagination turn does not belong to this issue")?,
+        )
+    } else {
+        None
+    };
+    let timestamp = cursor
+        .as_ref()
+        .and_then(|v| v["created_at_ms"].as_i64())
+        .unwrap_or(i64::MAX)
+        .to_string();
+    let id = cursor
+        .as_ref()
+        .and_then(|v| v["id"].as_str())
+        .unwrap_or("~");
+    let state = state.unwrap_or_default();
+    let attempts = rows(
+        db,
+        "SELECT id,issue_id,agent_id,profile_id,state,created_at_ms,ended_at_ms,coalesce(ended_at_ms,CAST(unixepoch('subsec')*1000 AS INTEGER))-created_at_ms AS duration_ms FROM attempts WHERE issue_id=? AND (?='' OR state=?) AND (created_at_ms < CAST(? AS INTEGER) OR (created_at_ms = CAST(? AS INTEGER) AND id < ?)) ORDER BY created_at_ms DESC,id DESC LIMIT CAST(? AS INTEGER)",
+        &[
+            &issue,
+            state,
+            state,
+            &timestamp,
+            &timestamp,
+            id,
+            &limit.to_string(),
+        ],
+    )?;
+    Ok(json!({"issue_id":issue,"turns":attempts}))
+}
+
 pub(crate) async fn status(path: &Path, env: &Environment, issue: Option<Uuid>) -> Result<Value> {
     let (cfg, reader) = inspection(path).await?;
     let report = crate::status::status(&reader, issue).await;
@@ -107,4 +248,71 @@ pub fn display_logs(report: &Value) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_rejects_ambiguity_and_accepts_exact_references() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE issues(id TEXT, identifier TEXT, url TEXT, workflow_id TEXT); CREATE TABLE attempts(id TEXT);
+            INSERT INTO issues VALUES ('00000000-0000-0000-0000-000000000001','owner/repo#22','https://github.com/owner/repo/issues/22','one');
+            INSERT INTO issues VALUES ('00000000-0000-0000-0000-000000000002','owner/repo#22','https://other/22','two');
+            INSERT INTO attempts VALUES ('abcdef12-0000-0000-0000-000000000001'),('abcdef12-0000-0000-0000-000000000002'),('12345678-0000-0000-0000-000000000003');")?;
+        assert_eq!(
+            resolve_issue_in(&db, "https://github.com/owner/repo/issues/22")?.to_string(),
+            "00000000-0000-0000-0000-000000000001"
+        );
+        let error = resolve_issue_in(&db, "owner/repo#22")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("one") && error.contains("two"));
+        assert!(
+            resolve_turn_in(&db, "abcdef12")
+                .unwrap_err()
+                .to_string()
+                .contains("000000000002")
+        );
+        assert_eq!(
+            resolve_turn_in(&db, "12345678")?.to_string(),
+            "12345678-0000-0000-0000-000000000003"
+        );
+        assert!(resolve_turn_in(&db, "1234567").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn history_pages_equal_timestamps_and_filters_states() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE attempts(id TEXT, issue_id TEXT, agent_id TEXT, profile_id TEXT, state TEXT, created_at_ms INTEGER, ended_at_ms INTEGER);
+          INSERT INTO attempts VALUES
+          ('00000000-0000-0000-0000-000000000001','10000000-0000-0000-0000-000000000000','agent','profile','succeeded',1,2),
+          ('00000000-0000-0000-0000-000000000002','10000000-0000-0000-0000-000000000000','agent','profile','failed',1,2),
+          ('00000000-0000-0000-0000-000000000003','10000000-0000-0000-0000-000000000000','agent','profile','failed',1,2);")?;
+        let issue = "10000000-0000-0000-0000-000000000000".parse()?;
+        let first = turns_in(&db, issue, None, 2, None)?;
+        assert_eq!(
+            first["turns"][0]["id"],
+            "00000000-0000-0000-0000-000000000003"
+        );
+        let next = turns_in(
+            &db,
+            issue,
+            None,
+            2,
+            Some("00000000-0000-0000-0000-000000000002".parse()?),
+        )?;
+        assert_eq!(next["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(next["turns"][0]["state"], "succeeded");
+        assert_eq!(
+            turns_in(&db, issue, Some("failed"), 20, None)?["turns"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        Ok(())
+    }
 }

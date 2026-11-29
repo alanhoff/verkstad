@@ -56,21 +56,35 @@ enum Command {
     /// Recover and supervise local jobs until a termination signal.
     Run,
     /// Pause an issue and stop its running turn.
-    Pause { issue: uuid::Uuid },
+    Pause { issue: String },
     /// Return a paused issue to the ready queue.
-    Resume { issue: uuid::Uuid },
+    Resume { issue: String },
     /// Cancel future work and stop the running turn.
-    Cancel { issue: uuid::Uuid },
+    Cancel { issue: String },
     /// Display a turn's retained stdout, stderr and outcome.
-    Logs { attempt: uuid::Uuid },
+    Logs { attempt: String },
+    /// List an issue's turns, newest first.
+    Turns {
+        issue: String,
+        #[arg(long, value_parser = ["launch_intent", "created", "running", "stopping", "unknown", "finalizing", "succeeded", "failed", "cancelled"])]
+        state: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        #[arg(long)]
+        before: Option<String>,
+    },
     /// Reclaim a finished issue's caches.
     Cleanup {
-        issue: uuid::Uuid,
+        issue: String,
         #[arg(long, required = true)]
         confirm: bool,
     },
     /// Show issues, their running turns and installation health.
-    Status { issue: Option<uuid::Uuid> },
+    Status {
+        issue: Option<String>,
+        #[arg(long, value_parser = ["ready", "running", "waiting", "paused", "done", "cancelled"])]
+        state: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -151,18 +165,26 @@ impl Cli {
             _ => None,
         };
         if let Some((issue, control)) = control {
-            let outcome = crate::control::send(config_path, *issue, control).await?;
+            let issue = crate::operator::resolve_issue(config_path, issue).await?;
+            let outcome = crate::control::send(config_path, issue, control).await?;
             return self.output(
                 &format!(
-                    "{} {} (pending control {:?})",
-                    outcome.issue_id, outcome.state, outcome.control_intent
+                    "{} {}{}",
+                    outcome.issue_id,
+                    outcome.state,
+                    outcome
+                        .control_intent
+                        .as_ref()
+                        .map(|c| format!(" (pending {c})"))
+                        .unwrap_or_default()
                 ),
                 serde_json::to_value(outcome)?,
             );
         }
         if let Command::Cleanup { issue, confirm } = &self.command {
             anyhow::ensure!(*confirm, "cleanup requires --confirm");
-            let report = crate::control::cleanup(config_path, *issue).await?;
+            let issue = crate::operator::resolve_issue(config_path, issue).await?;
+            let report = crate::control::cleanup(config_path, issue).await?;
             return self.output(
                 &format!("Cleaned workspace caches for {}", report["issue_id"]),
                 report,
@@ -170,11 +192,52 @@ impl Cli {
         }
         match &self.command {
             Command::Logs { attempt } => {
-                let report = crate::operator::logs(config_path, env, *attempt).await?;
+                let attempt = crate::operator::resolve_turn(config_path, attempt).await?;
+                let report = crate::operator::logs(config_path, env, attempt).await?;
                 return self.output(&crate::operator::display_logs(&report), report);
             }
-            Command::Status { issue } => {
-                let report = crate::operator::status(config_path, env, *issue).await?;
+            Command::Turns {
+                issue,
+                state,
+                limit,
+                before,
+            } => {
+                let issue = crate::operator::resolve_issue(config_path, issue).await?;
+                let before = match before {
+                    Some(value) => Some(crate::operator::resolve_turn(config_path, value).await?),
+                    None => None,
+                };
+                let report =
+                    crate::operator::turns(config_path, env, issue, state.clone(), *limit, before)
+                        .await?;
+                let message = report["turns"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|turn| {
+                        format!(
+                            "{}  {}  {}  {} ms",
+                            turn["id"].as_str().unwrap_or(""),
+                            turn["agent_id"].as_str().unwrap_or(""),
+                            turn["state"].as_str().unwrap_or(""),
+                            turn["duration_ms"]
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return self.output(&message, report);
+            }
+            Command::Status { issue, state } => {
+                let selected = match issue {
+                    Some(value) => Some(crate::operator::resolve_issue(config_path, value).await?),
+                    None => None,
+                };
+                let mut report = crate::operator::status(config_path, env, selected).await?;
+                if let Some(state) = state
+                    && let Some(issues) = report["issues"].as_array_mut()
+                {
+                    issues.retain(|issue| issue["state"].as_str() == Some(state));
+                }
                 return self.output(&crate::status::display(&report), report);
             }
             _ => {}
