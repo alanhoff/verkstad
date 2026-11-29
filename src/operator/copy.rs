@@ -9,11 +9,11 @@ use std::{
 };
 use uuid::Uuid;
 
-const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
+pub(super) const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_XDEV);
 
-fn remote_path(remote: &str) -> Result<&Path> {
+pub(super) fn remote_path(remote: &str) -> Result<&Path> {
     let path = Path::new(
         remote
             .strip_prefix("remote:")
@@ -34,7 +34,7 @@ fn remote_path(remote: &str) -> Result<&Path> {
     Ok(path)
 }
 
-fn root(root: &Path, issue: Uuid) -> Result<File> {
+pub(super) fn root(root: &Path, issue: Uuid) -> Result<File> {
     let root = File::open(root).context("open workspace root")?;
     Ok(File::from(
         unix::openat2(

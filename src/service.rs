@@ -70,7 +70,7 @@ async fn supervise(
                         None=>Err("Docker inventory is unavailable for cleanup".into()),
                     },
                     Admin::Import { issue, destination, staged } => {
-                        // Publication stays disabled until the durable journal and recovery path exist.
+                        // Do not publish until client cancellation and receipt recovery are wired.
                         drop((issue, destination, staged));
                         Err("retained imports are not yet available".into())
                     },
@@ -127,11 +127,53 @@ async fn connect(
         return Ok(None);
     };
     jobs::recover_cleanup(&coord, cfg).await?;
+    recover_imports(&coord, cfg, env).await?;
     eprintln!(
         "{}",
         json!({"event":"supervisor_started","installation":coord.installation,"config":cfg.hash})
     );
     Ok(Some(coord))
+}
+
+async fn import_inventory_idle(coord: &Coordinator, issue: uuid::Uuid, now: i64) -> Result<bool> {
+    let inventory = coord.inventory(now).await?;
+    let containers = coord.engine.list_owned(coord.installation).await?;
+    Ok(inventory.safe_to_admit
+        && !containers
+            .iter()
+            .any(|c| c.labels.get(crate::runtime::engine::ISSUE_LABEL) == Some(&issue.to_string())))
+}
+
+async fn recover_imports(coord: &Coordinator, cfg: &LoadedConfig, env: &Environment) -> Result<()> {
+    let pending: Vec<(String, String)> = coord.store.call(|db| {
+        let mut statement = db.prepare("SELECT issue_id,operation_id FROM workspace_imports WHERE phase IN ('preparing','prepared') ORDER BY created_at_ms,operation_id")?;
+        Ok(statement.query_map([], |r| Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }).await?;
+    for (issue, operation) in pending {
+        let issue = issue.parse()?;
+        let operation = operation.parse()?;
+        let result = async {
+            anyhow::ensure!(
+                import_inventory_idle(coord, issue, Utc::now().timestamp_millis()).await?,
+                "workspace inventory is not idle"
+            );
+            crate::operator::imports::recover_one(
+                &coord.store,
+                &cfg.main.storage.workspace_root,
+                issue,
+                operation,
+            )
+            .await
+        }
+        .await;
+        if let Err(error) = result {
+            eprintln!(
+                "{}",
+                json!({"event":"import_recovery_deferred","issue_id":issue,"operation_id":operation,"error":env.redact(&format!("{error:#}"))})
+            );
+        }
+    }
+    Ok(())
 }
 
 // Issue controls remain available while the scheduler awaits external observations or processes a reload.
