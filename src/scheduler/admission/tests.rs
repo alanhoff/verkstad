@@ -69,3 +69,57 @@ async fn chatgpt_reserves_the_login_until_finalization_and_skips_queued_turns() 
     store.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn durable_maintenance_reservation_blocks_admission_until_released() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("verkstad.yaml");
+    write_defaults(&path, SourceType::Csv, None, None)?;
+    let cfg = LoadedConfig::load(&path)?;
+    let storage = &cfg.main.storage;
+    let store = Store::open(&storage.database, &storage.workspace_root).await?;
+    snapshots::save(&store, &cfg).await?;
+    let workflow = cfg.workflows["csv-delivery"].clone();
+    let root = storage.workspace_root.clone();
+    let revision = cfg.hash.clone();
+    let issue = store
+        .transaction(move |tx| {
+            let snapshot = IssueSnapshot {
+                identifier: "copy-test".into(),
+                url: "https://example.test/issue".into(),
+                title: "copy".into(),
+                body: String::new(),
+                status: "open".into(),
+                labels: Vec::new(),
+                priority: Some(1),
+            };
+            ingest_tx(
+                tx,
+                &root,
+                &workflow,
+                &revision,
+                ("csv", "copy-test"),
+                &snapshot,
+                0,
+            )?
+            .context("insert fixture")
+        })
+        .await?;
+    let operation = Uuid::new_v4();
+    store
+        .transaction(move |tx| crate::runtime::maintenance::reserve(tx, issue, operation, 0))
+        .await?;
+    assert!(admit_next(&store, &cfg, 0).await?.is_none());
+    store.close().await?;
+    let store = Store::open(&storage.database, &storage.workspace_root).await?;
+    assert!(admit_next(&store, &cfg, 1).await?.is_none());
+    store
+        .transaction(move |tx| crate::runtime::maintenance::release(tx, issue, operation))
+        .await?;
+    assert_eq!(
+        admit_next(&store, &cfg, 1).await?.unwrap().issue_id,
+        issue.to_string()
+    );
+    store.close().await?;
+    Ok(())
+}

@@ -177,6 +177,7 @@ pub async fn admit_next(store: &Store, cfg: &LoadedConfig, now: i64) -> Result<O
                AND (SELECT COUNT(*) FROM active_issues) < ?2
                AND NOT EXISTS (SELECT 1 FROM runtime_incidents WHERE resolved_ms IS NULL)
                AND NOT EXISTS (SELECT 1 FROM active_issues WHERE issue_id=i.id)
+               AND NOT EXISTS (SELECT 1 FROM workspace_reservations WHERE issue_id=i.id)
              ORDER BY MAX(1, (CASE i.priority WHEN 0 THEN 5 ELSE i.priority END) -
                              ((?1 - i.ready_at_ms) / ?3)), i.ready_at_ms, i.id LIMIT 1",
             params![now, cap, aging_ms, enabled, auth_directories], |row| Ok((
@@ -329,6 +330,7 @@ pub async fn launch_still_valid(store: &Store, id: &str) -> Result<bool> {
                 "SELECT a.state IN ('launch_intent','created')
                     AND i.control_intent IS NULL
                     AND EXISTS(SELECT 1 FROM workspace_claims WHERE attempt_id=a.id)
+                    AND NOT EXISTS(SELECT 1 FROM workspace_reservations WHERE issue_id=a.issue_id)
                  FROM attempts a JOIN issues i ON i.id=a.issue_id WHERE a.id=?1",
                 [id],
                 |r| r.get(0),

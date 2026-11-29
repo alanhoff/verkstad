@@ -32,6 +32,10 @@ fn eligibility(db: &Connection, id: Uuid) -> Result<(i64, PathBuf)> {
             "attempts WHERE issue_id=? AND state NOT IN ('succeeded','failed','cancelled')",
         ),
         (
+            "operator reservation",
+            "workspace_reservations WHERE issue_id=?",
+        ),
+        (
             "pending job cleanup",
             "job_cleanup j JOIN attempts a ON a.id=j.attempt_id WHERE a.issue_id=? AND j.cleaned_at_ms IS NULL",
         ),
