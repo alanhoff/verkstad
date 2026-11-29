@@ -1,4 +1,4 @@
-use super::{Config, ProfileAuth, resolve};
+use super::{Config, ProfileAuth, bridge::BridgeDirectory, resolve};
 use anyhow::{Context, Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -137,9 +137,22 @@ impl SandboxConfig {
                 .values()
                 .filter_map(|profile| match &profile.auth {
                     ProfileAuth::StateDirectory { path, .. } => Some(path.clone()),
-                    ProfileAuth::Env { .. } => None,
+                    ProfileAuth::Env { .. } | ProfileAuth::Bridge {} => None,
                 }),
         );
+        let bridge_enabled = cfg
+            .profiles
+            .values()
+            .any(|p| matches!(p.auth, ProfileAuth::Bridge {}));
+        let bridge = BridgeDirectory::for_supervisor();
+        if bridge_enabled {
+            protected.push(bridge?.0);
+        } else if let Ok(directory) = bridge
+            && directory.0.exists()
+        {
+            // A credential stays protected when a reload disables bridge authentication.
+            protected.push(directory.0);
+        }
         for path in &mut protected {
             *path = resolve(Path::new("/"), path)?;
         }

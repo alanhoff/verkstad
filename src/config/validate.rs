@@ -223,6 +223,10 @@ fn validate_profile(profile: &Profile, reserved: &BTreeSet<&str>) -> Result<()> 
                 "shared credential refresh writes are unsupported; refresh the host credential outside jobs"
             );
         }
+        ProfileAuth::Bridge {} => ensure!(
+            profile.provider == Provider::Codex,
+            "bridge authentication requires the Codex provider"
+        ),
     }
     Ok(())
 }

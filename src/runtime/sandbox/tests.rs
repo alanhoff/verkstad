@@ -7,6 +7,8 @@ use crate::{
 use std::{fs, path::Path, process::Command, time::Duration};
 use tokio::time::{sleep, timeout};
 
+mod bridge;
+
 const DOCKERFILE: &str = r#"
 FROM busybox:1.37.0
 ARG PROVIDER
@@ -54,14 +56,14 @@ else
 fi
 "#;
 
-fn build_images(context: &Path, tag: &str) -> Result<()> {
+fn build_images(context: &Path, tag: &str, providers: &[&str], probe: &str) -> Result<()> {
     fs::write(context.join("Dockerfile"), DOCKERFILE)?;
-    fs::write(context.join("probe-job"), PROBE_JOB)?;
+    fs::write(context.join("probe-job"), probe)?;
     fs::write(
         context.join("verkstad-stdin"),
         include_str!("../../../docker/providers/verkstad-stdin"),
     )?;
-    for provider in ["codex", "claude"] {
+    for &provider in providers {
         let status = Command::new("docker")
             .args([
                 "build",
@@ -195,7 +197,7 @@ async fn workflow_sandbox_survives_restart_and_provider_handoff() -> Result<()> 
     let temp = tempfile::tempdir()?;
     let context = tempfile::tempdir()?;
     let tag = format!("verkstad-sandbox-probe-{}", Uuid::new_v4().simple());
-    build_images(context.path(), &tag)?;
+    build_images(context.path(), &tag, &["codex", "claude"], PROBE_JOB)?;
     let path = temp.path().join("verkstad.yaml");
     write_defaults(&path, SourceType::Csv, None, None)?;
     let input = temp.path().join("workflows");

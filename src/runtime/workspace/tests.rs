@@ -77,6 +77,48 @@ fn workspace() -> Result<(tempfile::TempDir, LoadedConfig, Workspace)> {
 }
 
 #[test]
+fn bridge_stages_the_session_link_and_scrubs_refreshed_credentials() -> Result<()> {
+    let (root, mut cfg, workspace) = workspace()?;
+    let bridge = crate::config::bridge::test_login(root.path())?;
+    let profile = cfg.main.profiles.get_mut("codex").unwrap();
+    profile.auth = ProfileAuth::Bridge {};
+    let attempt = Uuid::new_v4();
+    let uid = rustix::process::geteuid().as_raw();
+
+    workspace.prepare(
+        &cfg,
+        "delivery-agent",
+        &cfg.main.profiles["codex"],
+        "session",
+        attempt,
+        false,
+    )?;
+    workspace.stage_bridge(&bridge, "session", attempt, uid)?;
+    let link = workspace.private.join("state/codex/session/auth.json");
+    assert_eq!(fs::read_link(&link)?, Path::new(CONTAINER_CREDENTIAL));
+    let mut refreshed = bridge.read_login(uid)?;
+    refreshed["tokens"]["access_token"] = json!("rotated-access-token");
+    files::write(
+        &bridge.0,
+        Path::new(CREDENTIAL),
+        &serde_json::to_vec(&refreshed)?,
+    )?;
+    workspace.stage_bridge(&bridge, "session", attempt, uid)?;
+
+    let redact =
+        workspace.credential_redactor_with_refresh(Provider::Codex, attempt, Some(&refreshed))?;
+    assert_eq!(
+        redact("initial-access-token and rotated-access-token"),
+        "[redacted] and [redacted]"
+    );
+    workspace.forget_bridge_link("session")?;
+    workspace.forget_credential(Provider::Codex, attempt)?;
+    assert!(fs::symlink_metadata(&link).is_err());
+    assert_eq!(bridge.read_login(uid)?, refreshed);
+    Ok(())
+}
+
+#[test]
 fn reject_workspace_links_and_other_issue_paths() -> Result<()> {
     let (dir, cfg, ws) = workspace()?;
     let attempt = Uuid::new_v4();

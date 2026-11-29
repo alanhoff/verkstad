@@ -5,6 +5,52 @@ use tempfile::tempdir;
 
 const SAMPLE: &str = include_str!("../../config/verkstad.yaml");
 
+#[test]
+fn bridge_auth_is_codex_only_and_protects_its_host_directory() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("verkstad.yaml");
+    write_defaults(&path, SourceType::Csv, None, None)?;
+    let mut settings: Config = read_yaml(&path)?;
+    settings.profiles.get_mut("codex").unwrap().auth = ProfileAuth::Bridge {};
+    fs::write(&path, serde_saphyr::to_string(&settings)?)?;
+    let config = LoadedConfig::load(&path)?;
+    assert!(matches!(
+        config.main.profiles["codex"].auth,
+        ProfileAuth::Bridge {}
+    ));
+    fs::write(
+        dir.path().join(".env"),
+        "GITHUB_TOKEN=fixture\nANTHROPIC_API_KEY=fixture\n",
+    )?;
+    config.validate_environment(&Environment::load(&dir.path().join(".env"))?)?;
+
+    let home = bridge::BridgeDirectory::for_supervisor()?.0;
+    let sandbox = SandboxConfig {
+        setup: Vec::new(),
+        volumes: vec![WorkflowVolume::Bind {
+            source: home.parent().and_then(Path::parent).unwrap().to_owned(),
+            target: "/mnt/host".into(),
+            read_only: true,
+        }],
+    };
+    assert!(
+        sandbox
+            .validate_volumes(&config.main, None)
+            .unwrap_err()
+            .to_string()
+            .contains("overlaps supervisor path")
+    );
+
+    settings.profiles.get_mut("codex").unwrap().provider = Provider::Claude;
+    fs::write(&path, serde_saphyr::to_string(&settings)?)?;
+    assert!(
+        format!("{:#}", LoadedConfig::load(&path).unwrap_err())
+            .contains("requires the Codex provider")
+    );
+    assert!(serde_saphyr::from_str::<ProfileAuth>("kind: bridge\npath: /tmp\n").is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn sandbox_paths_are_workflow_relative_and_scripts_are_pinned() -> Result<()> {
     let dir = tempdir()?;

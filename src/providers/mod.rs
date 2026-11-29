@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::config::{Profile, Provider, UnattendedMode};
+use crate::config::{Profile, ProfileAuth, Provider, UnattendedMode};
 
 pub(crate) const GATEWAY_TOKEN_ENV: &str = "VERKSTAD_TOKEN";
 
@@ -50,6 +50,9 @@ pub fn prepare(
                 ]
                 .map(str::to_owned),
             );
+            if matches!(profile.auth, ProfileAuth::Bridge {}) {
+                argv.extend(["-c".into(), "cli_auth_credentials_store=\"file\"".into()]);
+            }
             // Codex adds this as a developer message and keeps its own model instructions.
             // A JSON string is a TOML basic string once DEL is escaped.
             // shortcut: an argument holds at most 128 KiB, use a file setting if Codex gains one

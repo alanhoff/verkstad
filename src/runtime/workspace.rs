@@ -2,7 +2,10 @@ pub(crate) mod files;
 mod native;
 
 use crate::{
-    config::{LoadedConfig, Profile, ProfileAuth, Provider},
+    config::{
+        LoadedConfig, Profile, ProfileAuth, Provider,
+        bridge::{BridgeDirectory, CONTAINER_CREDENTIAL, CREDENTIAL},
+    },
     domain::sha256,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -10,7 +13,8 @@ use serde::Serialize;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
-    os::unix::fs::PermissionsExt,
+    fs, io,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -343,6 +347,8 @@ impl Workspace {
                     read_only: true,
                 });
             }
+            // The launch manifest records the session before we create its bridge link.
+            ProfileAuth::Bridge {} => (),
         }
         let system_instructions = cfg.assets[&selected.instructions_file].clone();
         Ok(PreparedWorkspace {
@@ -352,6 +358,53 @@ impl Workspace {
             attempt,
             persistent_home,
         })
+    }
+
+    pub(super) fn stage_bridge(
+        &self,
+        directory: &BridgeDirectory,
+        context: &str,
+        attempt: Uuid,
+        uid: u32,
+    ) -> Result<()> {
+        let login = directory.read_login(uid)?;
+        self.stage_bridge_redaction(attempt, &login)?;
+        let link = self.bridge_link(context)?;
+        let target = Path::new(CONTAINER_CREDENTIAL);
+        match fs::symlink_metadata(&link) {
+            Ok(metadata) => ensure!(
+                metadata.is_symlink() && fs::read_link(&link)? == target,
+                "unexpected Codex auth.json in the session state"
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => symlink(target, link)?,
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    fn bridge_link(&self, context: &str) -> Result<PathBuf> {
+        files::name(context)?;
+        let state = files::directory(
+            &self.private,
+            &Path::new("state/codex").join(context),
+            false,
+        )?;
+        Ok(state.join(CREDENTIAL))
+    }
+
+    pub(super) fn forget_bridge_link(&self, context: &str) -> Result<()> {
+        let link = self.bridge_link(context)?;
+        match fs::symlink_metadata(&link) {
+            Ok(metadata) => {
+                if metadata.is_symlink() && fs::read_link(&link)? == Path::new(CONTAINER_CREDENTIAL)
+                {
+                    fs::remove_file(link)?;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
     }
 
     /// Mount the turn's system instructions, input and git configuration read-only.

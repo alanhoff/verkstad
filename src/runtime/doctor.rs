@@ -1,7 +1,7 @@
 //! Probe the configured image's own CLI without mounting a workspace or passing authentication.
 use super::{engine::Engine, workspace};
 use crate::{
-    config::{Profile, ProfileAuth, Provider},
+    config::{Profile, ProfileAuth, Provider, bridge::BridgeDirectory},
     providers,
 };
 use anyhow::{Context, Result, ensure};
@@ -46,6 +46,15 @@ pub(crate) async fn probe(engine: &Engine, docker_host: &str, profile: &Profile)
             tokio::task::spawn_blocking(move || workspace::validate_credential(&path, backend))
                 .await??;
             json!({"kind":"state_directory","credential_file_valid":true})
+        }
+        ProfileAuth::Bridge {} => {
+            tokio::task::spawn_blocking(|| {
+                BridgeDirectory::for_supervisor()?
+                    .read_login(rustix::process::geteuid().as_raw())
+                    .map(drop)
+            })
+            .await??;
+            json!({"kind":"bridge","credential_file_valid":true})
         }
     };
     let attempt = Uuid::new_v4();
