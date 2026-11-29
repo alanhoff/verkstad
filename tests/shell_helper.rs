@@ -1,0 +1,175 @@
+//! Exercises the experimental helper as an actual process, not a relay mock.
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rustix::process::{self, Pid, PidfdFlags, Signal};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Helper {
+    child: Child,
+    input: Option<ChildStdin>,
+    events: Receiver<Value>,
+}
+impl Helper {
+    fn start() -> Result<Self> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_verkstad-shell-helper"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let input = child.stdin.take();
+        let output = child.stdout.take().context("stdout")?;
+        let (tx, events) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if let Ok(event) = serde_json::from_str(&line)
+                    && tx.send(event).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            input,
+            events,
+        })
+    }
+    fn send(&mut self, value: Value) -> Result<()> {
+        let input = self.input.as_mut().context("input closed")?;
+        writeln!(input, "{value}")?;
+        input.flush()?;
+        Ok(())
+    }
+    fn command(&mut self, text: &str) -> Result<()> {
+        self.send(json!({"type":"input", "data":STANDARD.encode(text)}))
+    }
+    fn wait_text(&mut self, expected: &str, duration: Duration) -> Result<()> {
+        let deadline = Instant::now() + duration;
+        let mut output = Vec::new();
+        while Instant::now() < deadline {
+            if let Ok(event) = self.events.recv_timeout(Duration::from_millis(100)) {
+                if event["event"] == "challenge" {
+                    self.send(json!({"type":"ack","id":event["id"]}))?;
+                }
+                if event["event"] == "output" {
+                    output.extend(STANDARD.decode(event["data"].as_str().context("output data")?)?);
+                }
+                if String::from_utf8_lossy(&output).contains(expected) {
+                    return Ok(());
+                }
+            }
+        }
+        anyhow::bail!(
+            "missing {expected:?} in {:?}",
+            String::from_utf8_lossy(&output)
+        )
+    }
+    fn finish(&mut self, duration: Duration) -> Result<std::process::ExitStatus> {
+        let until = Instant::now() + duration;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            ensure!(Instant::now() < until, "helper did not exit");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn real_pty_resize_ctrl_c_and_eof_reap_detached_child() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut sentinel = Command::new("sleep").arg("30").spawn()?;
+    let mut helper = Helper::start()?;
+    let result = (|| -> Result<()> {
+        helper.send(json!({"type":"arm","rows":12,"columns":40}))?;
+        helper.command("stty size\n")?;
+        helper.wait_text("12 40", Duration::from_secs(5))?;
+        helper.send(json!({"type":"resize","rows":24,"columns":80}))?;
+        helper.command("stty size\n")?;
+        helper.wait_text("24 80", Duration::from_secs(5))?;
+        helper.command("sleep 30\n")?;
+        thread::sleep(Duration::from_millis(150));
+        helper.send(json!({"type":"input","data":STANDARD.encode([3])}))?;
+        helper.command("printf AFTER_%s INTERRUPT\n")?;
+        helper.wait_text("AFTER_INTERRUPT", Duration::from_secs(5))?;
+        let pids = tmp.path().join("child");
+        helper.command(&format!(
+            "setsid /bin/sh -c 'echo $$ > {}; exec sleep 30' &\n",
+            pids.display()
+        ))?;
+        let until = Instant::now() + Duration::from_secs(5);
+        let raw: i32 = loop {
+            if let Ok(text) = fs::read_to_string(&pids)
+                && let Ok(id) = text.trim().parse()
+            {
+                break id;
+            }
+            ensure!(Instant::now() < until, "detached child did not start");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let fd = process::pidfd_open(Pid::from_raw(raw).context("pid")?, PidfdFlags::empty())?;
+        drop(helper.input.take());
+        ensure!(
+            helper.finish(Duration::from_secs(5))?.success(),
+            "helper failed"
+        );
+        ensure!(
+            matches!(
+                process::pidfd_send_signal(&fd, Signal::CONT),
+                Err(rustix::io::Errno::SRCH)
+            ),
+            "detached child survived"
+        );
+        ensure!(sentinel.try_wait()?.is_none(), "sibling was killed");
+        Ok(())
+    })();
+    let _ = sentinel.kill();
+    let _ = sentinel.wait();
+    result
+}
+
+#[test]
+fn missing_lease_ack_expires_even_with_transport_open() -> Result<()> {
+    let mut helper = Helper::start()?;
+    helper.send(json!({"type":"arm","rows":12,"columns":40}))?;
+    let tmp = tempfile::tempdir()?;
+    let pids = tmp.path().join("child");
+    helper.command(&format!(
+        "setsid /bin/sh -c 'echo $$ > {}; exec sleep 30' &\nsleep 3; printf LEASE_%s RENEWED\n",
+        pids.display()
+    ))?;
+    let started = Instant::now();
+    helper.wait_text("LEASE_RENEWED", Duration::from_secs(6))?;
+    let raw: i32 = fs::read_to_string(pids)?.trim().parse()?;
+    let fd = process::pidfd_open(Pid::from_raw(raw).context("pid")?, PidfdFlags::empty())?;
+    // Keep the input pipe open, but acknowledge no further challenges.
+    let status = helper.finish(Duration::from_secs(14))?;
+    ensure!(!status.success(), "expired lease must report failure");
+    ensure!(
+        started.elapsed() >= Duration::from_secs(11),
+        "renewal did not extend lease"
+    );
+    ensure!(
+        matches!(
+            process::pidfd_send_signal(&fd, Signal::CONT),
+            Err(rustix::io::Errno::SRCH)
+        ),
+        "detached child survived lease expiry"
+    );
+    Ok(())
+}

@@ -17,6 +17,7 @@ todo = "warn"
 
 [package]
 name = "verkstad"
+default-run = "verkstad"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -42,7 +43,7 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
-rustix = { version = "1", features = ["fs", "process", "termios", "pty"] }
+rustix = { version = "1", features = ["fs", "process", "termios", "pty", "time"] }
 schemars = { version = "1", features = ["chrono04", "uuid1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
