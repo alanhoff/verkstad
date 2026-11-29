@@ -1,8 +1,193 @@
 use super::*;
+use crate::store::Store;
 use std::fs;
 use tempfile::tempdir;
 
 const SAMPLE: &str = include_str!("../../config/verkstad.yaml");
+
+#[tokio::test]
+async fn sandbox_paths_are_workflow_relative_and_scripts_are_pinned() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("verkstad.yaml");
+    write_defaults(&path, SourceType::Csv, None, None)?;
+    let original = LoadedConfig::load(&path)?;
+    assert!(
+        original.snapshot["workflows"]["csv-delivery"]
+            .get("sandbox")
+            .is_none()
+    );
+    let root = dir.path().canonicalize()?.join("workflows");
+    let path_to_yaml = root.join("csv.yaml");
+    let original_yaml = fs::read_to_string(&path_to_yaml)?;
+    let script = root.join("prepare.sh");
+    let source = root.join("data");
+    fs::create_dir(&source)?;
+    fs::write(&script, "#!/bin/sh\necho first\n")?;
+    fs::write(
+        &path_to_yaml,
+        format!(
+            "{original_yaml}\nsandbox:\n  config:\n    setup:\n      - file: ./prepare.sh\n    volumes:\n      - type: bind\n        source: ./data\n        target: /mnt/data\n"
+        ),
+    )?;
+    let first = LoadedConfig::load(&path)?;
+    let sandbox = &first.workflows["csv-delivery"]
+        .sandbox
+        .as_ref()
+        .unwrap()
+        .config;
+    assert_eq!(sandbox.setup[0].file, script);
+    assert!(matches!(sandbox.setup[0].run_as, SetupUser::User));
+    let WorkflowVolume::Bind {
+        source: actual,
+        target,
+        read_only,
+    } = &sandbox.volumes[0];
+    assert_eq!(actual, &source);
+    assert_eq!(target, "/mnt/data");
+    assert!(read_only);
+
+    let store = Store::open(
+        &first.main.storage.database,
+        &first.main.storage.workspace_root,
+    )
+    .await?;
+    snapshots::save(&store, &first).await?;
+    fs::write(&script, "#!/bin/sh\necho edited\n")?;
+    let edited = LoadedConfig::load(&path)?;
+    assert_ne!(first.hash, edited.hash);
+    let recovered = snapshots::revision(&store, &first.hash).await?;
+    assert_eq!(recovered.assets[&script], b"#!/bin/sh\necho first\n");
+    let old =
+        serde_json::from_value::<Workflow>(original.snapshot["workflows"]["csv-delivery"].clone())?;
+    assert!(old.sandbox.is_none());
+    store.close().await?;
+    Ok(())
+}
+
+#[test]
+fn sandbox_rejects_invalid_inputs_and_protects_supervisor_paths() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("verkstad.yaml");
+    write_defaults(&path, SourceType::Csv, None, None)?;
+    let workflow = dir.path().join("workflows/csv.yaml");
+    let original = fs::read_to_string(&workflow)?;
+    fs::create_dir(dir.path().join("workflows/share"))?;
+    fs::create_dir(dir.path().join("var"))?;
+    fs::write(
+        dir.path().join("workflows/prepare.sh"),
+        "echo missing shebang\n",
+    )?;
+    let bind = "      - type: bind\n        source: ./share\n        target: /mnt/share\n";
+    for (key, yaml, error) in [
+        (
+            "missing script",
+            "    setup: [{file: ./missing}]\n".into(),
+            "regular file",
+        ),
+        (
+            "run user",
+            "    setup: [{file: ./prepare.sh, run_as: other}]\n".into(),
+            "other",
+        ),
+        (
+            "shebang",
+            "    setup: [{file: ./prepare.sh}]\n".into(),
+            "shebang",
+        ),
+        (
+            "mount type",
+            format!(
+                "    volumes:\n{}",
+                bind.replace("type: bind", "type: volume")
+            ),
+            "volume",
+        ),
+        (
+            "relative target",
+            format!("    volumes:\n{}", bind.replace("/mnt/share", "mnt/share")),
+            "absolute",
+        ),
+        (
+            "parent component",
+            format!(
+                "    volumes:\n{}",
+                bind.replace("/mnt/share", "/mnt/../workspace")
+            ),
+            "normalized",
+        ),
+        (
+            "workspace target",
+            format!(
+                "    volumes:\n{}",
+                bind.replace("/mnt/share", "/workspace/jobs")
+            ),
+            "managed path",
+        ),
+        (
+            "wrapper target",
+            format!(
+                "    volumes:\n{}",
+                bind.replace("/mnt/share", "/usr/local/bin")
+            ),
+            "managed path",
+        ),
+        (
+            "duplicate target",
+            format!("    volumes:\n{bind}{bind}"),
+            "duplicate bind target",
+        ),
+        (
+            "missing source",
+            format!("    volumes:\n{}", bind.replace("./share", "./missing")),
+            "resolve bind source",
+        ),
+        (
+            "database source",
+            format!("    volumes:\n{}", bind.replace("./share", "../var")),
+            "supervisor path",
+        ),
+    ] {
+        fs::write(
+            &workflow,
+            format!("{original}\nsandbox:\n  config:\n{yaml}"),
+        )?;
+        let detail = format!("{:#}", LoadedConfig::load(&path).expect_err(key));
+        assert!(detail.contains(error), "{key}: {detail}");
+    }
+
+    fs::write(
+        &workflow,
+        format!("{original}\nsandbox:\n  config:\n    volumes:\n{bind}"),
+    )?;
+    let cfg = LoadedConfig::load(&path)?;
+    let data = dir.path().join("workflows/share");
+    let dotenv = data.join("credentials");
+    fs::write(
+        &dotenv,
+        "GITHUB_TOKEN=test-github\nOPENAI_API_KEY=test-codex\nANTHROPIC_API_KEY=test-claude\n",
+    )?;
+    assert!(
+        format!(
+            "{:#}",
+            cfg.validate_environment(&Environment::load(&dotenv)?)
+                .unwrap_err()
+        )
+        .contains("supervisor path")
+    );
+    fs::remove_file(dotenv)?;
+    fs::remove_dir(&data)?;
+    std::os::unix::fs::symlink(dir.path().join("var"), &data)?;
+    assert!(
+        cfg.workflows["csv-delivery"]
+            .sandbox
+            .as_ref()
+            .unwrap()
+            .config
+            .validate_volumes(&cfg.main, None)
+            .is_err()
+    );
+    Ok(())
+}
 
 #[test]
 fn provider_names_match_the_config_and_persisted_tags() -> Result<()> {

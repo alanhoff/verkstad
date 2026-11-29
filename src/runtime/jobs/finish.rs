@@ -65,6 +65,7 @@ pub async fn interrupt(
     reason: &str,
     now: i64,
 ) -> Result<()> {
+    sandbox::interrupt(coord, cfg, a, reason).await?;
     let identity = coord.identity(a)?;
     let seen = coord
         .engine

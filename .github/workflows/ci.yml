@@ -31,3 +31,6 @@ jobs:
 
       - name: Verify
         run: ./scripts/ci
+
+      - name: Verify workflow sandbox in Docker
+        run: cargo test --locked workflow_sandbox_survives_restart_and_provider_handoff -- --ignored

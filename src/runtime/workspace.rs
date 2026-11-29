@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -155,6 +156,20 @@ impl Workspace {
 
     pub fn open(root: &Path, issue: Uuid) -> Result<Self> {
         Self::directories(root, issue, false)
+    }
+
+    pub(super) fn setup_script(&self, id: Uuid) -> PathBuf {
+        self.private.join("sandbox").join(id.to_string())
+    }
+
+    pub(super) fn stage_setup(&self, id: Uuid, bytes: &[u8]) -> Result<PathBuf> {
+        let script = files::immutable(
+            &self.private,
+            &Path::new("sandbox").join(id.to_string()),
+            bytes,
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o555))?;
+        Ok(script)
     }
 
     fn directories(root: &Path, issue: Uuid, create: bool) -> Result<Self> {

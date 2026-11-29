@@ -125,6 +125,29 @@ An omitted or empty `workflows` list pauses intake and prevents new turns. A wor
 
 Run `verkstad run` in the foreground. Use `verkstad status` to see issues and their running turns. Press Ctrl-C or send SIGTERM for a supervised shutdown, which interrupts the running turns.
 
+## Configure the workflow sandbox
+
+Add `sandbox.config` to a workflow to prepare its provider images or share host directories with its agent turns.
+
+```yaml
+sandbox:
+  config:
+    setup:
+      - file: ./setup/install_rust.sh
+        run_as: root
+    volumes:
+      - type: bind
+        source: ./my-local-folder
+        target: /usr/share/nginx/html
+        read_only: true
+```
+
+Both lists are optional. Relative script and source paths resolve from the workflow YAML file. Setup scripts need a shebang identifying an interpreter in the provider image. Verkstad pins the script bytes when it loads the configuration. Reloading a changed script or mount definition applies it to newly claimed issues.
+
+The first turn of an issue run prepares its provider base image by running the setup scripts in order. `run_as: user` is the default and uses the turn's workspace UID and GID. Use `run_as: root` for installation inside the preparation container. Install shared tools in image paths visible to the agent, such as `/usr/local/bin`. Each distinct base image used by the run gets its own preparation. Resumed and retried turns reuse successful steps for that image. Setup uses the profile's resource limits and the configured job timeout. Check `verkstad logs TURN_UUID` for a setup script's stdout and stderr after a failed exit.
+
+Bind sources must be existing folders on the Docker host. Choose an absolute container target outside Verkstad's managed workspace and provider paths. Bind mounts are read-only by default. Set `read_only: false` to let agent turns write to a host folder with the workspace user's permissions. Agent turns receive the configured bind mounts and credentials after preparation finishes. Issue cleanup removes the run's prepared images. A reopened issue whose images were cleaned prepares its images again.
+
 ## Status, replies and source health
 
 The run owner calls `verkstad.set_status` with `working` on the first turn and after it resumes. `block`, `schedule` and `finish` set `blocked`, `scheduled` and `done` in the source during the tool call. The run changes state only after a clean exit. Verkstad does not move source statuses on its own.

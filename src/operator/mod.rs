@@ -46,7 +46,14 @@ pub(crate) async fn status(path: &Path, env: &Environment, issue: Option<Uuid>) 
 }
 
 /// The files `finish` retains for each turn.
-const LOG_FILES: &[&str] = &["final.md", "stdout.jsonl", "stderr.log", "metadata.json"];
+const LOG_FILES: &[&str] = &[
+    "final.md",
+    "stdout.jsonl",
+    "stderr.log",
+    "metadata.json",
+    "setup.stdout.log",
+    "setup.stderr.log",
+];
 
 /// Only terminal, supervisor-retained streams are eligible for display.
 pub(crate) async fn logs(path: &Path, env: &Environment, attempt: Uuid) -> Result<Value> {
