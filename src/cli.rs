@@ -83,6 +83,10 @@ enum Command {
         source: String,
         destination: String,
     },
+    /// Inspect a retained import's durable receipt.
+    CpReceipt { operation: uuid::Uuid },
+    /// Retry reconciliation of an interrupted retained import.
+    CpRecover { operation: uuid::Uuid },
     /// List an issue's turns, newest first.
     Turns {
         issue: String,
@@ -225,18 +229,41 @@ impl Cli {
                     !overwrite,
                     "overwrite is not yet available; choose a fresh destination"
                 );
-                anyhow::ensure!(
-                    source.starts_with("remote:"),
-                    "retained imports are not yet available"
-                );
                 let issue = crate::operator::resolve_issue(
                     config_path,
                     issue.as_deref().context("issue is required")?,
                 )
                 .await?;
-                let report =
-                    crate::operator::retained_copy(config_path, issue, source, destination).await?;
+                let report = if source.starts_with("remote:") {
+                    crate::operator::retained_copy(config_path, issue, source, destination).await?
+                } else {
+                    crate::control::import(config_path, issue, Path::new(source), destination)
+                        .await?
+                };
                 return self.output(&format!("Copied {} bytes", report["bytes"]), report);
+            }
+            Command::CpReceipt { operation } => {
+                let report = crate::control::receipt(config_path, *operation).await?;
+                return self.output(
+                    &format!(
+                        "Import {}: {}\n{}",
+                        operation,
+                        report["phase"].as_str().unwrap_or("unknown"),
+                        report["recovery"].as_str().unwrap_or("")
+                    ),
+                    report,
+                );
+            }
+            Command::CpRecover { operation } => {
+                let report = crate::control::recover_import(config_path, *operation).await?;
+                return self.output(
+                    &format!(
+                        "Import {}: {}",
+                        operation,
+                        report["phase"].as_str().unwrap_or("unknown")
+                    ),
+                    report,
+                );
             }
             Command::Logs {
                 attempt,

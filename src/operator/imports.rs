@@ -35,8 +35,6 @@ fn temp_name(operation: Uuid) -> String {
 }
 
 /// Called only by the serialized supervisor after verified inventory shows no issue containers.
-/// Kept unreachable from the control socket until cancellation and receipt lookup are implemented.
-#[allow(dead_code)]
 pub(crate) async fn publish(
     store: &Store,
     root_path: &Path,
@@ -44,12 +42,12 @@ pub(crate) async fn publish(
     destination: &str,
     mut staged: tempfile::NamedTempFile,
     inventory_idle: bool,
-    now: i64,
+    operation: Uuid,
 ) -> Result<Value> {
+    let now = chrono::Utc::now().timestamp_millis();
     ensure!(inventory_idle, "workspace inventory is not confirmed idle");
     remote_path(destination)?;
     let _ = parent(root_path, issue, destination)?;
-    let operation = Uuid::new_v4();
     let root_owned = root_path.to_owned();
     let dest = destination.to_owned();
     let expected = root_owned
@@ -215,7 +213,7 @@ mod tests {
                 "remote:/workspace/artifacts/x",
                 staged(&store, b"bad")?,
                 false,
-                1
+                Uuid::new_v4()
             )
             .await
             .is_err()
@@ -237,7 +235,7 @@ mod tests {
                 "remote:/workspace/artifacts/x",
                 staged(&store, b"busy")?,
                 true,
-                1
+                Uuid::new_v4()
             )
             .await
             .is_err()
@@ -259,7 +257,7 @@ mod tests {
             "remote:/workspace/artifacts/x",
             staged(&store, bytes)?,
             true,
-            2,
+            Uuid::new_v4(),
         )
         .await?;
         assert_eq!(receipt["bytes"], bytes.len());
@@ -275,7 +273,7 @@ mod tests {
                 "remote:/workspace/artifacts/x",
                 staged(&store, b"other")?,
                 true,
-                3
+                Uuid::new_v4()
             )
             .await
             .is_err()
@@ -308,7 +306,7 @@ mod tests {
                 "remote:/workspace/artifacts/sub/x",
                 staged(&store, b"bad")?,
                 true,
-                1
+                Uuid::new_v4()
             )
             .await
             .is_err()
@@ -400,6 +398,23 @@ mod tests {
         assert!(recover_one(&store, &root, issue, op).await.is_err());
         assert!(
             store
+                .call(move |db| maintenance::reserved(db, issue))
+                .await?
+        );
+        let receipt = crate::control::import_receipt(&store, op).await?;
+        assert_eq!(receipt["phase"], "preparing");
+        assert!(receipt["recovery"].as_str().unwrap().contains("cp-recover"));
+        assert!(
+            receipt["temporary_path"]
+                .as_str()
+                .unwrap()
+                .ends_with(&temp_name(op))
+        );
+        // Explicit operator cleanup makes the formerly ambiguous state reconcilable.
+        unix::unlinkat(&dir, name.as_str(), unix::AtFlags::empty())?;
+        recover_one(&store, &root, issue, op).await?;
+        assert!(
+            !store
                 .call(move |db| maintenance::reserved(db, issue))
                 .await?
         );

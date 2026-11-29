@@ -69,10 +69,24 @@ async fn supervise(
                         Some(c)=>crate::operator::cleanup(c,&cfg,env,issue,now).await.map_err(|e|env.redact(&format!("{e:#}"))),
                         None=>Err("Docker inventory is unavailable for cleanup".into()),
                     },
-                    Admin::Import { issue, destination, staged } => {
-                        // Do not publish until client cancellation and receipt recovery are wired.
-                        drop((issue, destination, staged));
-                        Err("retained imports are not yet available".into())
+                    Admin::RecoverImport(operation) => match &coord {
+                        Some(c) => async {
+                            let id = operation.to_string();
+                            let (issue, phase): (String,String) = store.call(move |db| Ok(db.query_row("SELECT issue_id,phase FROM workspace_imports WHERE operation_id=?", [id], |r| Ok((r.get(0)?,r.get(1)?)))?)).await?;
+                            if matches!(phase.as_str(), "committed" | "aborted") { return crate::control::import_receipt(store, operation).await; }
+                            let issue = issue.parse()?;
+                            anyhow::ensure!(import_inventory_idle(c, issue, now).await?, "workspace inventory is not idle");
+                            crate::operator::imports::recover_one(store, &cfg.main.storage.workspace_root, issue, operation).await?;
+                            crate::control::import_receipt(store, operation).await
+                        }.await.map_err(|e| env.redact(&format!("{e:#}"))),
+                        None => Err("Docker inventory is unavailable; recovery refused".into()),
+                    },
+                    Admin::Import { issue, operation, destination, staged } => match &coord {
+                        Some(c) => async {
+                            let idle = import_inventory_idle(c, issue, now).await?;
+                            crate::operator::imports::publish(store, &cfg.main.storage.workspace_root, issue, &destination, staged, idle, operation).await
+                        }.await.map_err(|e| env.redact(&format!("{e:#}"))),
+                        None => Err("Docker inventory is unavailable; retained import refused".into()),
                     },
                 };
                 let _=reply.send(result);

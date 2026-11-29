@@ -33,16 +33,25 @@ enum Request {
     },
     Import {
         issue: Uuid,
+        operation: Uuid,
         destination: String,
         size: u64,
+    },
+    ImportReceipt {
+        operation: Uuid,
+    },
+    RecoverImport {
+        operation: Uuid,
     },
 }
 
 pub(crate) enum Admin {
     Reload,
     Cleanup(Uuid),
+    RecoverImport(Uuid),
     Import {
         issue: Uuid,
+        operation: Uuid,
         destination: String,
         staged: tempfile::NamedTempFile,
     },
@@ -139,6 +148,7 @@ impl Socket {
                     }
                     Ok(Request::Import {
                         issue,
+                        operation,
                         destination,
                         size,
                     }) => {
@@ -147,11 +157,27 @@ impl Socket {
                             .context("too many transfer sessions")?;
                         let response = match stage_import(&mut stream, store, size).await {
                             Ok(staged) => {
+                                stream
+                                    .write_all(
+                                        format!(
+                                            "{{\"staged\":true,\"operation_id\":\"{operation}\"}}\n"
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await?;
+                                let commit = tokio::time::timeout(
+                                    Duration::from_secs(30),
+                                    read_line(&mut stream),
+                                )
+                                .await
+                                .context("commit request timed out")??;
+                                ensure!(commit == b"commit\n", "import cancelled before commit");
                                 let (tx, rx) = oneshot::channel();
                                 admin
                                     .send((
                                         Admin::Import {
                                             issue,
+                                            operation,
                                             destination,
                                             staged,
                                         },
@@ -170,13 +196,23 @@ impl Socket {
                         stream.shutdown().await?;
                         return Ok(());
                     }
+                    Ok(Request::ImportReceipt { operation }) => {
+                        let report = import_receipt(store, operation).await?;
+                        stream
+                            .write_all(&serde_json::to_vec(&Response::Report(report))?)
+                            .await?;
+                        stream.shutdown().await?;
+                        return Ok(());
+                    }
                     Ok(cmd) => {
                         let command = match cmd {
                             Request::Reload => Admin::Reload,
                             Request::Cleanup { issue } => Admin::Cleanup(issue),
+                            Request::RecoverImport { operation } => Admin::RecoverImport(operation),
                             Request::Control { .. } => unreachable!(),
                             Request::Follow { .. } => unreachable!(),
                             Request::Import { .. } => unreachable!(),
+                            Request::ImportReceipt { .. } => unreachable!(),
                         };
                         let (tx, rx) = oneshot::channel();
                         admin
@@ -200,6 +236,108 @@ impl Socket {
 }
 
 const IMPORT_LIMIT: u64 = 16 * 1024 * 1024;
+
+pub(crate) async fn import_receipt(store: &Store, operation: Uuid) -> Result<Value> {
+    use rusqlite::OptionalExtension;
+    store.call(move |db| {
+        let row = db.query_row("SELECT w.issue_id,w.destination,w.phase,w.bytes,w.digest,i.workspace_path FROM workspace_imports w JOIN issues i ON i.id=w.issue_id WHERE w.operation_id=?", [operation.to_string()], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?))).optional()?;
+        Ok(match row {
+            Some((issue, destination, phase, bytes, digest, workspace)) => {
+                let relative = destination.strip_prefix("remote:/workspace/").map(Path::new);
+                let temporary = relative.and_then(Path::parent).map(|parent| Path::new(&workspace).join(parent).join(format!(".verkstad-copy-{operation}")));
+                let recovery = match phase.as_str() {
+                    "preparing" => format!("If still preparing after a restart, inspect {} after confirming no writers. If it is this operation's incomplete temporary file, remove it, then run verkstad cp-recover {operation}. Keep the reservation until recovery succeeds.", temporary.as_ref().map(|p|p.display().to_string()).unwrap_or_else(|| "the journalled temporary path".into())),
+                    "prepared" => format!("Run verkstad cp-recover {operation} to retry reconciliation while the supervisor verifies the workspace is idle. Keep the reservation until recovery succeeds."),
+                    "committed" => "The file was committed; the receipt records its destination and digest.".to_owned(),
+                    "aborted" => "The operation was aborted without replacing a destination.".to_owned(),
+                    _ => "Unknown journal state; keep the reservation and inspect the supervisor logs.".to_owned(),
+                };
+                serde_json::json!({"operation_id":operation,"issue_id":issue,"destination":destination,"phase":phase,"bytes":bytes,"sha256":digest,"temporary_path":temporary,"recovery":recovery})
+            },
+            None => serde_json::json!({"operation_id":operation,"phase":"not_recorded","recovery":"The operation may still be queued; retry receipt lookup before starting another import."}),
+        })
+    }).await
+}
+
+pub(crate) async fn receipt(config: &Path, operation: Uuid) -> Result<Value> {
+    match exchange(config, Request::ImportReceipt { operation }).await? {
+        Response::Report(value) => Ok(value),
+        _ => bail!("unexpected receipt response"),
+    }
+}
+
+pub(crate) async fn recover_import(config: &Path, operation: Uuid) -> Result<Value> {
+    match exchange(config, Request::RecoverImport { operation }).await? {
+        Response::Report(value) => Ok(value),
+        _ => bail!("unexpected recovery response"),
+    }
+}
+
+pub(crate) async fn import(
+    config: &Path,
+    issue: Uuid,
+    source: &Path,
+    destination: &str,
+) -> Result<Value> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure!(
+        destination.starts_with("remote:"),
+        "destination must start with remote:"
+    );
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(source)
+        .context("open local source")?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1,
+        "source must be a regular file without links"
+    );
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(IMPORT_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= IMPORT_LIMIT,
+        "import exceeds 16 MiB staging limit"
+    );
+    let operation = Uuid::new_v4();
+    eprintln!(
+        "Import operation {operation}; check with verkstad cp-receipt {operation} if the connection is lost."
+    );
+    let mut stream = UnixStream::connect(location::socket(config)?)
+        .await
+        .context("connect to running Verkstad supervisor")?;
+    let mut request = serde_json::to_vec(&Request::Import {
+        issue,
+        operation,
+        destination: destination.to_owned(),
+        size: bytes.len() as u64,
+    })?;
+    request.push(b'\n');
+    stream.write_all(&request).await?;
+    let ready: Value = serde_json::from_slice(&read_line(&mut stream).await?)?;
+    ensure!(ready["ready"] == true, "supervisor refused import: {ready}");
+    stream.write_all(&bytes).await?;
+    let staged: Value = serde_json::from_slice(&read_line(&mut stream).await?)?;
+    ensure!(
+        staged["staged"] == true && staged["operation_id"].as_str() == Some(&operation.to_string()),
+        "supervisor did not acknowledge staging: {staged}"
+    );
+    // This message is the explicit commit boundary. After it, query the ID if the connection fails.
+    stream
+        .write_all(b"commit\n")
+        .await
+        .context("commit delivery uncertain; check the operation receipt")?;
+    stream.shutdown().await?;
+    match serde_json::from_slice::<Response>(&read_line(&mut stream).await?)? {
+        Response::Report(value) => Ok(value),
+        Response::Error(detail) => bail!("{detail}"),
+        _ => bail!("unexpected import response; check the operation receipt"),
+    }
+}
 
 async fn stage_import(
     stream: &mut UnixStream,
@@ -346,6 +484,190 @@ pub async fn cleanup(config: &Path, issue: Uuid) -> Result<Value> {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cli_import_and_receipt_use_supervisor_with_fake_idle_inventory() -> Result<()> {
+        use clap::Parser;
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.yaml");
+        crate::config::write_defaults(&config, crate::config::SourceType::Csv, None, None)?;
+        let cfg = crate::config::LoadedConfig::load(&config)?;
+        let root = cfg.main.storage.workspace_root.clone();
+        let store = Store::open(&cfg.main.storage.database, &root).await?;
+        store.record_config("test", "{}").await?;
+        let issue = Uuid::new_v4();
+        let path = root.join(issue.to_string());
+        fs::create_dir_all(path.join("artifacts"))?;
+        let workspace = path.to_string_lossy().to_string();
+        store.transaction(move |db| { db.execute("INSERT INTO issues(id,identifier,url,workflow_id,owner_agent_id,config_revision,state,remote_snapshot_json,workspace_path,created_at_ms,updated_at_ms) VALUES(?,'fixture','url','wf','agent','test','waiting','{}',?,0,0)", rusqlite::params![issue.to_string(),workspace])?; Ok(()) }).await?;
+        let socket = Socket::bind(&config)?;
+        let (admin, mut commands): (Commands, _) = mpsc::channel(4);
+        let store_task = store.clone();
+        let root_task = root.clone();
+        let (sent, received) = oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let (command, reply) = commands.recv().await.context("missing admin request")?;
+            let Admin::Import {
+                issue,
+                operation,
+                destination,
+                staged,
+            } = command
+            else {
+                anyhow::bail!("wrong admin request")
+            };
+            let result = crate::operator::imports::publish(
+                &store_task,
+                &root_task,
+                issue,
+                &destination,
+                staged,
+                true,
+                operation,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = reply.send(result);
+            let _ = sent.send(operation);
+            Ok::<_, anyhow::Error>(())
+        });
+        let store_task = store.clone();
+        let server = tokio::spawn(async move {
+            let env = crate::config::Environment::process();
+            let slots = Arc::new(Semaphore::new(8));
+            for _ in 0..2 {
+                let stream = socket.accept().await?;
+                Socket::serve(stream, &store_task, &admin, &env, &slots).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let input = dir.path().join("binary");
+        fs::write(&input, [0, 255, 1, 2])?;
+        let cli = crate::cli::Cli::try_parse_from([
+            "verkstad",
+            "--config",
+            config.to_str().unwrap(),
+            "cp",
+            "--issue",
+            &issue.to_string(),
+            input.to_str().unwrap(),
+            "remote:/workspace/artifacts/input",
+        ])?;
+        cli.execute().await?;
+        let operation = received.await?;
+        assert_eq!(fs::read(path.join("artifacts/input"))?, [0, 255, 1, 2]);
+        let receipt = receipt(&config, operation).await?;
+        assert_eq!(receipt["phase"], "committed");
+        worker.await??;
+        server.await??;
+        store.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnect_before_commit_never_dispatches_but_after_commit_does() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("workspace");
+        let store = Store::open(&dir.path().join("db"), &root).await?;
+        store.record_config("test", "{}").await?;
+        let issue = Uuid::new_v4();
+        let path = root.join(issue.to_string());
+        fs::create_dir_all(path.join("artifacts"))?;
+        let workspace = path.to_string_lossy().to_string();
+        store.transaction(move |tx| { tx.execute("INSERT INTO issues(id,identifier,url,workflow_id,owner_agent_id,config_revision,state,remote_snapshot_json,workspace_path,created_at_ms,updated_at_ms) VALUES(?,'fixture','url','wf','agent','test','waiting','{}',?,0,0)", rusqlite::params![issue.to_string(),workspace])?; Ok(()) }).await?;
+        for commit in [false, true] {
+            let (server, mut client) = UnixStream::pair()?;
+            let (sender, mut receiver) = mpsc::channel(2);
+            let store_task = store.clone();
+            let task = tokio::spawn(async move {
+                Socket::serve(
+                    server,
+                    &store_task,
+                    &sender,
+                    &crate::config::Environment::process(),
+                    &Arc::new(Semaphore::new(8)),
+                )
+                .await
+            });
+            let operation = Uuid::new_v4();
+            let request = Request::Import {
+                issue,
+                operation,
+                destination: "remote:/workspace/artifacts/x".into(),
+                size: 3,
+            };
+            client.write_all(&serde_json::to_vec(&request)?).await?;
+            client.write_all(b"\n").await?;
+            let ready: Value = serde_json::from_slice(&read_line(&mut client).await?)?;
+            assert_eq!(ready["ready"], true);
+            client.write_all(b"abc").await?;
+            let staged: Value = serde_json::from_slice(&read_line(&mut client).await?)?;
+            assert_eq!(staged["staged"], true);
+            if commit {
+                client.write_all(b"commit\n").await?;
+            }
+            drop(client);
+            if commit {
+                let (command, reply) =
+                    tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                        .await?
+                        .context("commit was not dispatched")?;
+                let Admin::Import {
+                    issue,
+                    operation: received,
+                    destination,
+                    staged,
+                } = command
+                else {
+                    anyhow::bail!("wrong command")
+                };
+                assert_eq!(received, operation);
+                let result = crate::operator::imports::publish(
+                    &store,
+                    &root,
+                    issue,
+                    &destination,
+                    staged,
+                    true,
+                    operation,
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
+                let _ = reply.send(result);
+                let (server, mut receipt_client) = UnixStream::pair()?;
+                let (admin, _receiver) = mpsc::channel(1);
+                let task_store = store.clone();
+                let receipt_task = tokio::spawn(async move {
+                    Socket::serve(
+                        server,
+                        &task_store,
+                        &admin,
+                        &crate::config::Environment::process(),
+                        &Arc::new(Semaphore::new(8)),
+                    )
+                    .await
+                });
+                receipt_client
+                    .write_all(&serde_json::to_vec(&Request::ImportReceipt { operation })?)
+                    .await?;
+                receipt_client.write_all(b"\n").await?;
+                receipt_client.shutdown().await?;
+                let response: Response = serde_json::from_slice(&read_line(receipt_client).await?)?;
+                let Response::Report(receipt) = response else {
+                    anyhow::bail!("expected receipt")
+                };
+                assert_eq!(receipt["phase"], "committed");
+                receipt_task.await??;
+                assert_eq!(fs::read(path.join("artifacts/x"))?, b"abc");
+            } else {
+                assert!(!path.join("artifacts/x").exists());
+            }
+            let _ = task.await?;
+            assert!(receiver.try_recv().is_err());
+        }
+        store.close().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn import_transfer_stages_binary_and_discards_short_upload() -> Result<()> {
