@@ -7,6 +7,7 @@ pub mod workspace;
 
 pub mod stream_redaction;
 
+pub(crate) mod copy_pause;
 pub(crate) mod live_logs;
 
 pub mod maintenance;

@@ -102,7 +102,6 @@ pub async fn interrupt(
             )
             .await?;
             coord
-                .engine
                 .stop(&identity, &c.id, cfg.main.runtime.shutdown_grace_seconds)
                 .await?;
             Ok(())

@@ -51,6 +51,8 @@ async fn supervise(
     let mut ticker = interval(Duration::from_secs(cfg.main.runtime.scheduler_tick_seconds));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut reconnect = Instant::now();
+    let mut copy_pause_recovery = interval(Duration::from_secs(1));
+    copy_pause_recovery.set_missed_tick_behavior(MissedTickBehavior::Skip);
     crate::runtime::shell_recovery::reconcile_receipts(store, &cfg.main.storage.workspace_root)
         .await?;
     let mut shell_recovery = interval(Duration::from_secs(30));
@@ -119,6 +121,12 @@ async fn supervise(
                     eprintln!("{}", json!({"event":"shell_recovery_error", "error":env.redact(&format!("{error:#}"))}));
                 }
             }
+            _=copy_pause_recovery.tick()=>{
+                if let Some(c)=&coord
+                    && let Err(error) = crate::runtime::copy_pause::recover(c, Utc::now().timestamp_millis(), false).await {
+                    eprintln!("{}", json!({"event":"copy_pause_recovery_error", "error":env.redact(&format!("{error:#}"))}));
+                }
+            }
             _=ticker.tick()=>{
                 let result = async {
                     settings::check_due(store,env,&mut sources).await?;
@@ -164,6 +172,7 @@ async fn connect(
     let Some(coord) = Coordinator::connect(store, cfg, env).await? else {
         return Ok(None);
     };
+    crate::runtime::copy_pause::recover(&coord, Utc::now().timestamp_millis(), true).await?;
     jobs::recover_cleanup(&coord, cfg).await?;
     recover_imports(&coord, cfg, env).await?;
     crate::runtime::shell_recovery::reconcile(&coord.engine, &coord.store, coord.installation)

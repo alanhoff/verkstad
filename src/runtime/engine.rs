@@ -390,6 +390,9 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub(super) async fn lifecycle_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lifecycle.lock().await
+    }
     pub async fn connect(endpoint: &str) -> Result<Self> {
         ensure!(
             endpoint.starts_with("unix:///"),
@@ -580,16 +583,18 @@ impl Engine {
         Ok(current)
     }
 
-    pub async fn stop(&self, identity: &Identity, id: &str, grace: u64) -> Result<Container> {
-        let _guard = self.lifecycle.lock().await;
+    pub(super) async fn stop_locked(
+        &self,
+        identity: &Identity,
+        id: &str,
+        grace: u64,
+    ) -> Result<Container> {
         let current = self.owned(identity, id).await?;
         match current.phase {
             Phase::Created | Phase::Exited { .. } => return Ok(current),
-            Phase::Paused => self
-                .docker
-                .unpause_container(id)
-                .await
-                .context("unpause managed container before stop")?,
+            Phase::Paused => bail!(
+                "container is paused without a confirmed copy pause release; refusing to unpause"
+            ),
             Phase::Running | Phase::Restarting | Phase::Stopping => (),
             _ => bail!("cannot confirm container is stoppable: {:?}", current.phase),
         }

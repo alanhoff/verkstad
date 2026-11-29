@@ -48,6 +48,35 @@ fn record_inventory(
 }
 
 impl Coordinator {
+    /// Serialize stop with the durable copy-pause fence for this exact attempt.
+    pub(crate) async fn stop(
+        &self,
+        identity: &Identity,
+        id: &str,
+        grace: u64,
+    ) -> Result<Container> {
+        ensure!(
+            identity.installation == self.installation,
+            "installation differs from coordinator"
+        );
+        let _guard = self.engine.lifecycle_guard().await;
+        let attempt = identity.attempt.to_string();
+        let fenced: bool = self
+            .store
+            .call(move |db| {
+                Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM copy_pauses WHERE attempt_id=?)",
+                    [attempt],
+                    |r| r.get(0),
+                )?)
+            })
+            .await?;
+        ensure!(
+            !fenced,
+            "copy pause requires reconciliation before stopping this turn"
+        );
+        self.engine.stop_locked(identity, id, grace).await
+    }
     pub(crate) async fn connect(
         store: &Store,
         cfg: &LoadedConfig,

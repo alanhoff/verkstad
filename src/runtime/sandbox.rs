@@ -144,7 +144,7 @@ impl Step {
         );
         let identity = self.identity(coord)?;
         if let Some(current) = self.inspect(coord).await? {
-            let stopped = coord.engine.stop(&identity, &current.id, grace).await?;
+            let stopped = coord.stop(&identity, &current.id, grace).await?;
             coord.engine.remove_setup(&identity, &stopped).await?;
         }
         let id = self.id.clone();
