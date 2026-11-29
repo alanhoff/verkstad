@@ -34,10 +34,6 @@ enum Request {
     Shell {
         attempt: Uuid,
     },
-    #[cfg(test)]
-    TestShell {
-        attempt: Uuid,
-    },
     Import {
         issue: Uuid,
         operation: Uuid,
@@ -153,18 +149,6 @@ impl Socket {
                         }
                         return Ok(());
                     }
-                    #[cfg(test)]
-                    Ok(Request::TestShell { attempt }) => {
-                        let _permit = live_slots.try_acquire().context("too many live sessions")?;
-                        if let Err(error) =
-                            crate::runtime::shell_access::serve_test(&mut stream, store, attempt)
-                                .await
-                        {
-                            let event = serde_json::json!({"event":"error", "message":env.redact(&format!("{error:#}"))});
-                            let _ = stream.write_all(format!("{event}\n").as_bytes()).await;
-                        }
-                        return Ok(());
-                    }
                     Ok(Request::Shell { attempt }) => {
                         let _permit = live_slots.try_acquire().context("too many live sessions")?;
                         if let Err(error) =
@@ -241,8 +225,6 @@ impl Socket {
                             Request::Control { .. } => unreachable!(),
                             Request::Follow { .. } => unreachable!(),
                             Request::Shell { .. } => unreachable!(),
-                            #[cfg(test)]
-                            Request::TestShell { .. } => unreachable!(),
                             Request::Import { .. } => unreachable!(),
                             Request::ImportReceipt { .. } => unreachable!(),
                         };
@@ -551,6 +533,12 @@ mod stream_tests {
         let attempt = Uuid::new_v4();
         let ws = crate::runtime::workspace::Workspace::seed(&cfg, issue)?;
         let workspace = ws.root.to_string_lossy().to_string();
+        let receipt_source = root
+            .join(".verkstad-private")
+            .join(issue.to_string())
+            .join("shell-receipts")
+            .join(attempt.to_string());
+        fs::create_dir_all(&receipt_source)?;
         let metadata = fs::metadata(&ws.root)?;
         let user = format!("{}:{}", metadata.uid(), metadata.gid());
         let docker_id = "a".repeat(64);
@@ -561,7 +549,7 @@ mod stream_tests {
         store.transaction(move |db| {
             db.execute("INSERT INTO installation(singleton,id) VALUES(1,?)", [Uuid::new_v4().to_string()])?;
             db.execute("INSERT INTO issues(id,identifier,url,workflow_id,owner_agent_id,config_revision,state,remote_snapshot_json,workspace_path,created_at_ms,updated_at_ms) VALUES(?,'fixture','url','wf','agent',?,'running','{}',?,0,0)", rusqlite::params![issue.to_string(),revision,workspace])?;
-            db.execute("INSERT INTO attempts(id,issue_id,agent_id,profile_id,config_revision,state,container_name,docker_id,created_at_ms) VALUES(?,?,'agent','profile',?,'running',?,?,0)", rusqlite::params![attempt.to_string(),issue.to_string(),revision,name_for_db,docker_for_db])?;
+            db.execute("INSERT INTO attempts(id,issue_id,agent_id,profile_id,config_revision,state,container_name,docker_id,image_digest,created_at_ms) VALUES(?,?,'agent','profile',?,'running',?,?,'sha256:fixture',0)", rusqlite::params![attempt.to_string(),issue.to_string(),revision,name_for_db,docker_for_db])?;
             Ok(())
         }).await?;
         let installation: String = store
@@ -573,7 +561,7 @@ mod stream_tests {
                 )
             })
             .await?;
-        let inspect = serde_json::json!({"Id":docker_id,"Name":format!("/{container_name}"),"Image":"sha256:fixture","Config":{"User":user,"Labels":{"verkstad.installation":installation,"verkstad.issue":issue.to_string(),"verkstad.attempt":attempt.to_string()}},"State":{"Status":"running","Running":true,"Paused":false,"StartedAt":"2026-01-01T00:00:00Z"},"Mounts":[]}).to_string();
+        let inspect = serde_json::json!({"Id":docker_id,"Name":format!("/{container_name}"),"Image":"sha256:fixture","Config":{"User":user,"Labels":{"verkstad.installation":installation,"verkstad.issue":issue.to_string(),"verkstad.attempt":attempt.to_string()}},"State":{"Status":"running","Running":true,"Paused":false,"StartedAt":"2026-01-01T00:00:00Z"},"Mounts":[{"Type":"bind","Source":receipt_source,"Destination":"/run/verkstad/shell-receipts","RW":true}]}).to_string();
         let listener = UnixListener::bind(&socket_path)?;
         let (finished, completed) = oneshot::channel();
         let server = tokio::spawn(async move {
@@ -627,54 +615,81 @@ mod stream_tests {
                             b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n",
                         )
                         .await?;
-                    let helper_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("target/debug/verkstad-shell-helper");
-                    let mut helper = tokio::process::Command::new(helper_path)
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::null())
-                        .kill_on_drop(true)
-                        .spawn()?;
-                    let mut helper_in = helper.stdin.take().context("helper stdin")?;
-                    let mut helper_out = helper.stdout.take().context("helper stdout")?;
-                    let (mut read, mut write) = connection.into_split();
-                    let incoming = tokio::spawn(async move {
-                        let _ = tokio::io::copy(&mut read, &mut helper_in).await;
-                        let _ = helper_in.shutdown().await;
-                    });
-                    let outgoing = tokio::spawn(async move {
-                        let mut data = [0u8; 8192];
-                        loop {
-                            let n = helper_out.read(&mut data).await?;
-                            if n == 0 {
-                                break;
-                            }
-                            let mut header = [0u8; 8];
-                            header[0] = 1;
-                            header[4..].copy_from_slice(&(n as u32).to_be_bytes());
-                            if write.write_all(&header[..3]).await.is_err()
-                                || write.write_all(&header[3..]).await.is_err()
-                                || write.write_all(&data[..n / 2]).await.is_err()
-                                || write.write_all(&data[n / 2..n]).await.is_err()
-                            {
-                                break;
-                            }
+                    let destination = receipt_source.clone();
+                    let done = finished.take().context("duplicate exec start")?;
+                    tokio::spawn(async move {
+                        let result = async {
+                            let helper_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                                .join("target/debug/verkstad-shell-helper");
+                            let mut helper = tokio::process::Command::new(helper_path)
+                                .stdin(std::process::Stdio::piped())
+                                .stdout(std::process::Stdio::piped())
+                                .stderr(std::process::Stdio::null())
+                                .kill_on_drop(true)
+                                .spawn()?;
+                            let mut helper_in = helper.stdin.take().context("helper stdin")?;
+                            let mut helper_out = helper.stdout.take().context("helper stdout")?;
+                            let (mut read, mut write) = connection.into_split();
+                            let incoming = tokio::spawn(async move {
+                                let mut reader = BufReader::new(&mut read);
+                                loop {
+                                    let mut line = Vec::new();
+                                    match reader.read_until(b'\n', &mut line).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(_) => {
+                                            if let Ok(mut frame) =
+                                                serde_json::from_slice::<Value>(&line)
+                                                && frame["type"] == "arm"
+                                            {
+                                                frame["receipt"]["directory"] =
+                                                    serde_json::json!(destination);
+                                                line = format!("{frame}\n").into_bytes();
+                                            }
+                                            if helper_in.write_all(&line).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                let _ = helper_in.shutdown().await;
+                            });
+                            let outgoing = tokio::spawn(async move {
+                                let mut data = [0u8; 8192];
+                                loop {
+                                    let n = helper_out.read(&mut data).await?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    let mut header = [0u8; 8];
+                                    header[0] = 1;
+                                    header[4..].copy_from_slice(&(n as u32).to_be_bytes());
+                                    if write.write_all(&header[..3]).await.is_err()
+                                        || write.write_all(&header[3..]).await.is_err()
+                                        || write.write_all(&data[..n / 2]).await.is_err()
+                                        || write.write_all(&data[n / 2..n]).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok::<_, std::io::Error>(())
+                            });
+                            let status =
+                                tokio::time::timeout(Duration::from_secs(15), helper.wait())
+                                    .await??;
+                            incoming.abort();
+                            outgoing.abort();
+                            Ok::<_, anyhow::Error>(status.code())
                         }
-                        Ok::<_, std::io::Error>(())
+                        .await;
+                        let _ = done.send(result.ok().flatten());
                     });
-                    let status =
-                        tokio::time::timeout(Duration::from_secs(15), helper.wait()).await??;
-                    incoming.abort();
-                    outgoing.abort();
-                    if let Some(done) = finished.take() {
-                        let _ = done.send(status.code());
-                    }
-                    break;
+                    continue;
                 } else {
                     bail!("unexpected Engine request {first}")
                 };
                 connection.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await?;
             }
+            #[allow(unreachable_code)]
             Ok::<_, anyhow::Error>(())
         });
         let mut sentinel = std::process::Command::new("sleep").arg("30").spawn()?;
@@ -693,7 +708,7 @@ mod stream_tests {
         });
         let data = STANDARD.encode(b"printf ROUNDTRIP_%s OK\n");
         let frame = format!("{}\n", serde_json::json!({"type":"input","data":data}));
-        let mut first = serde_json::to_vec(&Request::TestShell { attempt })?;
+        let mut first = serde_json::to_vec(&Request::Shell { attempt })?;
         first.push(b'\n');
         first.extend_from_slice(&frame.as_bytes()[..frame.len() / 2]);
         // The first viewer frame is coalesced with the request, then fragmented.
@@ -751,7 +766,8 @@ mod stream_tests {
         ensure!(sentinel.try_wait()?.is_none(), "provider sentinel exited");
         let _ = sentinel.kill();
         let _ = sentinel.wait();
-        server.await??;
+        server.abort();
+        let _ = server.await;
         store.close().await?;
         let reopened = Store::open(&cfg.main.storage.database, &root).await?;
         crate::runtime::shell_recovery::reconcile_receipts(&reopened, &root).await?;

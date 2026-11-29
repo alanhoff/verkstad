@@ -19,6 +19,7 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) const SHELL_RECEIPT_TARGET: &str = "/run/verkstad/shell-receipts";
 const HOME_DIRECTORIES: &[&str] = &[".cache", ".npm", ".local", ".cargo", ".rustup"];
 
 #[derive(Clone, Debug, Serialize)]
@@ -42,6 +43,9 @@ impl JobMount {
         let attempt = attempt.to_string();
         let inputs = private.join("jobs").join(&attempt);
         let (expected_source, directory, readonly) = match path.as_slice() {
+            ["", "run", "verkstad", "shell-receipts"] => {
+                (private.join("shell-receipts").join(&attempt), true, false)
+            }
             [
                 "",
                 "workspace",
@@ -307,11 +311,22 @@ impl Workspace {
         files::directory(&self.root, state_rel, true)?;
         let job = job(attempt);
         files::directory(&self.root, &job, true)?;
-        let mut mounts = vec![JobMount {
-            source: state.clone(),
-            target: prefix.clone(),
-            read_only: false,
-        }];
+        let mut mounts = vec![
+            JobMount {
+                source: state.clone(),
+                target: prefix.clone(),
+                read_only: false,
+            },
+            JobMount {
+                source: files::directory(
+                    &self.private,
+                    &Path::new("shell-receipts").join(attempt.to_string()),
+                    true,
+                )?,
+                target: SHELL_RECEIPT_TARGET.into(),
+                read_only: false,
+            },
+        ];
         let home = if with_home {
             HOME_DIRECTORIES
                 .iter()

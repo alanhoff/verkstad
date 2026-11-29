@@ -305,3 +305,31 @@ fn live_redaction_history_is_private_immutable_and_fixed_file_only() -> Result<(
     assert!(ws.live_secrets(attempt).is_err());
     Ok(())
 }
+
+#[test]
+fn receipt_mount_is_scoped_to_turn_and_writable() -> Result<()> {
+    let (_dir, cfg, ws) = workspace()?;
+    let attempt = Uuid::new_v4();
+    let prepared = ws.prepare(
+        &cfg,
+        "code-agent",
+        &cfg.main.profiles["claude"],
+        "receipt-test",
+        attempt,
+        false,
+    )?;
+    let mount = prepared
+        .mounts
+        .iter()
+        .find(|m| m.target == SHELL_RECEIPT_TARGET)
+        .context("receipt mount missing")?;
+    assert_eq!(
+        mount.validated_source(attempt, &ws.private)?,
+        ws.private.join("shell-receipts").join(attempt.to_string())
+    );
+    assert!(mount.validated_source(Uuid::new_v4(), &ws.private).is_err());
+    let mut invalid = mount.clone();
+    invalid.read_only = true;
+    assert!(invalid.validated_source(attempt, &ws.private).is_err());
+    Ok(())
+}

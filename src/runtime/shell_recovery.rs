@@ -83,6 +83,7 @@ pub(crate) async fn reconcile_receipts(store: &Store, root: &std::path::Path) ->
         let relative = std::path::PathBuf::from(".verkstad-private")
             .join(issue.to_string())
             .join("shell-receipts")
+            .join(attempt.to_string())
             .join(format!("{session}.json"));
         let spec = crate::runtime::shell_receipt::Spec {
             identity: crate::runtime::shell_receipt::Identity {
@@ -203,7 +204,8 @@ mod tests {
         let dir = root
             .join(".verkstad-private")
             .join(issue.to_string())
-            .join("shell-receipts");
+            .join("shell-receipts")
+            .join(attempt.to_string());
         std::fs::create_dir_all(&dir)?;
         let spec = Spec {
             identity: ReceiptIdentity {

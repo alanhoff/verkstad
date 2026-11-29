@@ -72,6 +72,8 @@ fn target_path(target: &str) -> Result<&Path> {
         "/workspace",
         "/home/verkstad",
         "/usr/local/bin/verkstad-stdin",
+        "/usr/local/bin/verkstad-shell-helper",
+        "/run/verkstad/shell-receipts",
         "/run/verkstad-setup",
         "/dev",
         "/proc",

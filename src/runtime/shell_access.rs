@@ -20,25 +20,9 @@ use uuid::Uuid;
 const HELPER: &str = "/usr/local/bin/verkstad-shell-helper";
 
 pub(crate) async fn serve(stream: &mut UnixStream, store: &Store, attempt: Uuid) -> Result<()> {
-    serve_impl(stream, store, attempt, false).await
-}
-#[cfg(test)]
-pub(crate) async fn serve_test(
-    stream: &mut UnixStream,
-    store: &Store,
-    attempt: Uuid,
-) -> Result<()> {
-    serve_impl(stream, store, attempt, true).await
-}
-async fn serve_impl(
-    stream: &mut UnixStream,
-    store: &Store,
-    attempt: Uuid,
-    _test_arm: bool,
-) -> Result<()> {
     let id = attempt.to_string();
-    let (installation, issue, name, docker, revision): (String,String,String,String,String) = store.call(move |db| {
-        Ok(db.query_row("SELECT (SELECT id FROM installation WHERE singleton=1), issue_id,container_name,docker_id,config_revision FROM attempts WHERE id=? AND state='running'", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?)
+    let (installation, issue, name, docker, revision, image): (String,String,String,String,String,String) = store.call(move |db| {
+        Ok(db.query_row("SELECT (SELECT id FROM installation WHERE singleton=1), issue_id,container_name,docker_id,config_revision,image_digest FROM attempts WHERE id=? AND state='running'", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?)
     }).await.context("turn is not running or lacks its recorded identity; use retained logs")?;
     let identity = Identity {
         installation: installation.parse()?,
@@ -54,8 +38,29 @@ async fn serve_impl(
     let metadata = std::fs::metadata(&workspace.root)?;
     ensure!(metadata.uid() != 0, "shell job user must be non-root");
     let expected_user = format!("{}:{}", metadata.uid(), metadata.gid());
+    let receipt_source = workspace
+        .private
+        .join("shell-receipts")
+        .join(attempt.to_string());
+    let receipt_meta = std::fs::symlink_metadata(&receipt_source)
+        .context("shell receipt directory missing; restart turn with an updated image")?;
+    ensure!(
+        receipt_meta.is_dir()
+            && receipt_meta.uid() == metadata.uid()
+            && receipt_meta.mode() & 0o700 == 0o700
+            && receipt_source.canonicalize()? == receipt_source,
+        "invalid shell receipt directory ownership or path"
+    );
     let engine = Engine::connect(&cfg.main.runtime.docker_host).await?;
-    let generation = inspect(&engine, &identity, &docker, &expected_user).await?;
+    let generation = inspect(
+        &engine,
+        &identity,
+        &docker,
+        &expected_user,
+        &receipt_source,
+        &image,
+    )
+    .await?;
     let session = Uuid::new_v4();
     record_intent(store, session, attempt, &docker, &generation).await?;
     let config = CreateExecOptions::<String> {
@@ -77,7 +82,16 @@ async fn serve_impl(
     ensure!(!exec.id.is_empty(), "Docker omitted shell exec id");
     record_created(store, session, &exec.id).await?;
     ensure!(
-        inspect(&engine, &identity, &docker, &expected_user).await? == generation,
+        inspect(
+            &engine,
+            &identity,
+            &docker,
+            &expected_user,
+            &receipt_source,
+            &image
+        )
+        .await?
+            == generation,
         "container generation changed during shell setup"
     );
     let id = attempt.to_string();
@@ -104,23 +118,18 @@ async fn serve_impl(
     else {
         bail!("Docker detached shell helper")
     };
-    #[cfg(test)]
-    if _test_arm {
-        return test_relay(
-            stream,
-            store,
-            session,
-            &workspace.private,
-            &mut output,
-            &mut input,
-        )
-        .await;
-    }
-    // No ARM can be sent until authenticated restart receipts and relay exist.
-    probe(&mut output, &mut input).await?;
-    let report = serde_json::json!({"event":"unavailable", "session":session, "cleanup":"unconfirmed", "message":"shell session recovery is not implemented"});
-    stream.write_all(format!("{report}\n").as_bytes()).await?;
-    Ok(())
+    let ctx = ArmContext {
+        store,
+        session,
+        engine: &engine,
+        identity: &identity,
+        docker: &docker,
+        user: &expected_user,
+        source: &receipt_source,
+        generation: &generation,
+        image: &image,
+    };
+    armed_relay(stream, ctx, &mut output, &mut input).await
 }
 
 async fn record_intent(
@@ -163,15 +172,20 @@ async fn record_start_intent(store: &Store, session: Uuid) -> Result<()> {
         .await
 }
 
-// This test-only route is intentionally inaccessible in production builds. It
-// exercises the real supervisor and Engine attachment without asserting that
-// the unfinished recovery protocol makes interactive sessions safe to expose.
-#[cfg(test)]
-async fn test_relay<S, W>(
-    stream: &mut UnixStream,
-    store: &Store,
+struct ArmContext<'a> {
+    store: &'a Store,
     session: Uuid,
-    private: &Path,
+    engine: &'a Engine,
+    identity: &'a Identity,
+    docker: &'a str,
+    user: &'a str,
+    source: &'a Path,
+    generation: &'a str,
+    image: &'a str,
+}
+async fn armed_relay<S, W>(
+    stream: &mut UnixStream,
+    ctx: ArmContext<'_>,
     output: &mut S,
     input: &mut W,
 ) -> Result<()>
@@ -181,45 +195,72 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut pending = Vec::new();
-    let hello = loop {
-        let frame = output
-            .try_next()
-            .await?
-            .context("helper disconnected before hello")?;
-        let LogOutput::StdOut { message } = frame else {
-            bail!("helper hello error")
-        };
-        pending.extend_from_slice(&message);
-        ensure!(pending.len() <= 32768, "helper frame too large");
-        if let Some(n) = pending.iter().position(|b| *b == b'\n') {
-            break pending.drain(..=n).collect::<Vec<_>>();
+    let hello = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = output
+                .try_next()
+                .await?
+                .context("helper disconnected before hello")?;
+            let LogOutput::StdOut { message } = frame else {
+                bail!("helper hello error")
+            };
+            pending.extend_from_slice(&message);
+            ensure!(pending.len() <= 32768, "helper frame too large");
+            if let Some(n) = pending.iter().position(|b| *b == b'\n') {
+                break Ok::<_, anyhow::Error>(pending.drain(..=n).collect::<Vec<_>>());
+            }
         }
-    };
+    })
+    .await
+    .context("helper hello timed out")??;
     let value: serde_json::Value = serde_json::from_slice(&hello)?;
     ensure!(
         value["event"] == "hello" && value["version"] == 1,
         "invalid helper version"
     );
-    use std::os::unix::fs::DirBuilderExt;
-    let directory = private.join("shell-receipts");
-    match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
-        Ok(()) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-        Err(e) => return Err(e.into()),
-    }
-    let directory = directory.canonicalize()?;
     let mut secret = [0u8; 32];
     openssl::rand::rand_bytes(&mut secret)?;
-    let spec = store.transaction(move |db| {
-        let row: (String,String,String,String) = db.query_row("SELECT attempt_id,container_id,start_generation,exec_id FROM shell_sessions WHERE id=? AND phase='started_unarmed' AND exec_id IS NOT NULL AND EXISTS (SELECT 1 FROM attempts WHERE attempts.id=shell_sessions.attempt_id AND attempts.state='running' AND attempts.docker_id=shell_sessions.container_id)",[session.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let session = ctx.session;
+    ensure!(
+        inspect(
+            ctx.engine,
+            ctx.identity,
+            ctx.docker,
+            ctx.user,
+            ctx.source,
+            ctx.image
+        )
+        .await?
+            == ctx.generation,
+        "container generation changed before ARM"
+    );
+    let spec = ctx.store.transaction(move |db| {
+        let row: (String,String,String,String) = db.query_row("SELECT attempt_id,container_id,start_generation,exec_id FROM shell_sessions WHERE id=? AND phase='started_unarmed' AND exec_id IS NOT NULL AND EXISTS (SELECT 1 FROM attempts WHERE attempts.id=shell_sessions.attempt_id AND attempts.state='running' AND attempts.docker_id=shell_sessions.container_id AND NOT EXISTS(SELECT 1 FROM workspace_reservations w WHERE w.issue_id=attempts.issue_id))",[session.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         db.execute("UPDATE shell_sessions SET arm_intent=1 WHERE id=? AND arm_intent=0", [session.to_string()])?;
         db.execute("INSERT INTO shell_receipt_keys(session_id,secret) VALUES(?,?)", rusqlite::params![session.to_string(),secret.as_slice()])?;
-        Ok(crate::runtime::shell_receipt::Spec { identity:crate::runtime::shell_receipt::Identity { session,attempt:row.0.parse()?,container:row.1,generation:row.2,exec:row.3 }, key:hex::encode(secret), directory:directory.to_string_lossy().into_owned() })
+        Ok(crate::runtime::shell_receipt::Spec { identity:crate::runtime::shell_receipt::Identity { session,attempt:row.0.parse()?,container:row.1,generation:row.2,exec:row.3 }, key:hex::encode(secret), directory:crate::runtime::workspace::SHELL_RECEIPT_TARGET.into() })
     }).await?;
     let arm = serde_json::json!({"type":"arm","rows":12,"columns":40,"receipt":spec});
-    input.write_all(format!("{arm}\n").as_bytes()).await?;
-    relay_frames(stream, output, input, pending).await?;
-    Ok(())
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        input.write_all(format!("{arm}\n").as_bytes()),
+    )
+    .await
+    .context("helper ARM timed out")??;
+    let attempt = ctx.identity.attempt.to_string();
+    let relay = relay_frames(stream, output, input, pending);
+    tokio::pin!(relay);
+    let mut poll = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            result = &mut relay => return result,
+            _ = poll.tick() => {
+                let id=attempt.clone();
+                let running: bool=ctx.store.call(move |db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE id=? AND state='running')", [id], |r|r.get(0))?)).await?;
+                if !running { bail!("turn ended; shell cleanup unconfirmed"); }
+            }
+        }
+    }
 }
 
 /// Relay bounded line frames while the original viewer is connected. This does
@@ -351,16 +392,28 @@ where
     Ok(())
 }
 
-async fn inspect(engine: &Engine, identity: &Identity, id: &str, user: &str) -> Result<String> {
+async fn inspect(
+    engine: &Engine,
+    identity: &Identity,
+    id: &str,
+    user: &str,
+    receipt_source: &Path,
+    image: &str,
+) -> Result<String> {
     engine.live_target(identity, id).await?;
     let raw = engine.client().inspect_container(id, None).await?;
-    validate_inspection(raw, id, user)
+    ensure!(
+        raw.image.as_deref() == Some(image),
+        "container image differs from recorded job image"
+    );
+    validate_inspection(raw, id, user, receipt_source)
 }
 
 fn validate_inspection(
     raw: bollard::models::ContainerInspectResponse,
     id: &str,
     user: &str,
+    receipt_source: &Path,
 ) -> Result<String> {
     ensure!(
         raw.id.as_deref() == Some(id),
@@ -370,6 +423,8 @@ fn validate_inspection(
         raw.config.as_ref().and_then(|c| c.user.as_deref()) == Some(user),
         "container user differs from recorded job user"
     );
+    let target = Path::new(crate::runtime::workspace::SHELL_RECEIPT_TARGET);
+    let mut found = false;
     for mount in raw.mounts.context("container mounts missing")? {
         let destination = mount
             .destination
@@ -379,7 +434,23 @@ fn validate_inspection(
             path.is_absolute() && !Path::new(HELPER).starts_with(path),
             "mount shadows shell helper"
         );
+        if path == target {
+            ensure!(
+                !found
+                    && mount.typ.as_deref() == Some("bind")
+                    && mount.source.as_deref().map(Path::new) == Some(receipt_source)
+                    && mount.rw == Some(true),
+                "invalid shell receipt bind mount"
+            );
+            found = true;
+        } else {
+            ensure!(
+                !path.starts_with(target) && !target.starts_with(path),
+                "mount overlaps shell receipt directory"
+            );
+        }
     }
+    ensure!(found, "shell receipt bind mount missing");
     let state = raw.state.context("container state missing")?;
     ensure!(state.running == Some(true), "turn is no longer running");
     let started = state
@@ -466,26 +537,89 @@ mod tests {
 
     #[test]
     fn inspection_requires_generation_exact_user_and_unshadowed_helper() -> Result<()> {
-        let raw = json!({"Id":"full-id","Config":{"User":"1000:1000"},"State":{"Running":true,"StartedAt":"2026-01-01T00:00:00Z"},"Mounts":[{"Destination":"/workspace"}]});
+        let raw = json!({"Id":"full-id","Config":{"User":"1000:1000"},"State":{"Running":true,"StartedAt":"2026-01-01T00:00:00Z"},"Mounts":[{"Destination":"/run/verkstad/shell-receipts","Source":"/trusted","Type":"bind","RW":true}]});
         let parse = |value| serde_json::from_value(value).map_err(anyhow::Error::from);
         assert_eq!(
-            validate_inspection(parse(raw.clone())?, "full-id", "1000:1000")?,
+            validate_inspection(
+                parse(raw.clone())?,
+                "full-id",
+                "1000:1000",
+                Path::new("/trusted")
+            )?,
             "2026-01-01T00:00:00Z"
         );
-        assert!(validate_inspection(parse(raw.clone())?, "other", "1000:1000").is_err());
-        assert!(validate_inspection(parse(raw.clone())?, "full-id", "1001:1000").is_err());
+        assert!(
+            validate_inspection(
+                parse(raw.clone())?,
+                "other",
+                "1000:1000",
+                Path::new("/trusted")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_inspection(
+                parse(raw.clone())?,
+                "full-id",
+                "1001:1000",
+                Path::new("/trusted")
+            )
+            .is_err()
+        );
+        for bad in [
+            json!([]),
+            json!([{"Destination":"/run/verkstad/shell-receipts","Source":"/wrong","Type":"bind","RW":true}]),
+            json!([{"Destination":"/run/verkstad/shell-receipts","Source":"/trusted","Type":"bind","RW":false}]),
+            json!([{"Destination":"/run/verkstad/shell-receipts","Source":"/trusted","Type":"volume","RW":true}]),
+        ] {
+            let mut invalid = raw.clone();
+            invalid["Mounts"] = bad;
+            assert!(
+                validate_inspection(
+                    parse(invalid)?,
+                    "full-id",
+                    "1000:1000",
+                    Path::new("/trusted")
+                )
+                .is_err()
+            );
+        }
         let mut shadow = raw.clone();
         shadow["Mounts"][0]["Destination"] = json!("/usr/local");
-        assert!(validate_inspection(parse(shadow)?, "full-id", "1000:1000").is_err());
+        assert!(
+            validate_inspection(
+                parse(shadow)?,
+                "full-id",
+                "1000:1000",
+                Path::new("/trusted")
+            )
+            .is_err()
+        );
         let mut stopped = raw.clone();
         stopped["State"]["Running"] = json!(false);
-        assert!(validate_inspection(parse(stopped)?, "full-id", "1000:1000").is_err());
+        assert!(
+            validate_inspection(
+                parse(stopped)?,
+                "full-id",
+                "1000:1000",
+                Path::new("/trusted")
+            )
+            .is_err()
+        );
         let mut missing = raw;
         missing["State"]
             .as_object_mut()
             .unwrap()
             .remove("StartedAt");
-        assert!(validate_inspection(parse(missing)?, "full-id", "1000:1000").is_err());
+        assert!(
+            validate_inspection(
+                parse(missing)?,
+                "full-id",
+                "1000:1000",
+                Path::new("/trusted")
+            )
+            .is_err()
+        );
         Ok(())
     }
 }
