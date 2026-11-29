@@ -10,3 +10,5 @@ pub mod stream_redaction;
 pub(crate) mod live_logs;
 
 pub mod maintenance;
+
+pub mod shell;
