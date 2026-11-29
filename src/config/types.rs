@@ -66,6 +66,8 @@ pub struct Workflow {
     pub id: String,
     pub source: WorkflowSource,
     pub orchestrator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<super::Sandbox>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]

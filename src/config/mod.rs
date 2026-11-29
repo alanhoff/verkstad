@@ -1,6 +1,7 @@
 mod defaults;
 mod environment;
 mod filter;
+mod sandbox;
 pub(crate) mod snapshots;
 pub mod source;
 mod types;
@@ -9,6 +10,7 @@ mod validate;
 pub use defaults::{InitTeam, write_defaults};
 pub use environment::Environment;
 pub use filter::{Filter, Operand, Predicate};
+pub use sandbox::{Sandbox, SandboxConfig, SetupScript, SetupUser, WorkflowVolume};
 pub use types::*;
 pub(crate) use validate::repository;
 
@@ -52,7 +54,7 @@ pub struct LoadedConfig {
     pub roles: BTreeMap<String, Role>,
     pub workflows: BTreeMap<String, Workflow>,
     pub mcp_servers: BTreeMap<String, McpServer>,
-    /// Immutable input bytes. A running job must not reread changing role files from disk.
+    /// Immutable input bytes for roles, workspace templates, and sandbox setup.
     pub assets: BTreeMap<PathBuf, Vec<u8>>,
     pub snapshot: Value,
     pub hash: String,
@@ -117,9 +119,15 @@ impl LoadedConfig {
         for path in &mut main.workflows {
             *path = resolve(base, path)?;
             let mut workflow: Workflow = read_yaml(path)?;
+            let workflow_dir = path.parent().context("workflow has no directory")?;
             if let WorkflowSource::Csv { config, .. } = &mut workflow.source {
-                let workflow_dir = path.parent().context("workflow has no directory")?;
                 config.path = resolve(workflow_dir, &config.path).context("CSV source path")?;
+            }
+            if let Some(sandbox) = &mut workflow.sandbox {
+                sandbox
+                    .config
+                    .load(workflow_dir, &mut assets)
+                    .with_context(|| format!("workflow {} sandbox", workflow.id))?;
             }
             let id = workflow.id.clone();
             ensure!(
@@ -164,6 +172,16 @@ impl LoadedConfig {
                 env.get(name).is_some(),
                 "unresolved required environment reference {name}"
             );
+        }
+        if let Some(file) = env.file() {
+            for (id, workflow) in &self.workflows {
+                if let Some(sandbox) = &workflow.sandbox {
+                    sandbox
+                        .config
+                        .validate_volumes(config, Some(file))
+                        .with_context(|| format!("workflow {id} sandbox volumes"))?;
+                }
+            }
         }
         Ok(())
     }
