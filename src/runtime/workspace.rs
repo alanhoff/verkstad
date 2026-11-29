@@ -4,7 +4,7 @@ mod native;
 use crate::{
     config::{
         LoadedConfig, Profile, ProfileAuth, Provider,
-        bridge::{BridgeDirectory, CONTAINER_CREDENTIAL, CREDENTIAL},
+        chatgpt::{CONTAINER_CREDENTIAL, CREDENTIAL, ChatgptDirectory},
     },
     domain::sha256,
 };
@@ -347,8 +347,8 @@ impl Workspace {
                     read_only: true,
                 });
             }
-            // The launch manifest records the session before we create its bridge link.
-            ProfileAuth::Bridge {} => (),
+            // The launch manifest records the session before we create its auth link.
+            ProfileAuth::Chatgpt {} => (),
         }
         let system_instructions = cfg.assets[&selected.instructions_file].clone();
         Ok(PreparedWorkspace {
@@ -360,16 +360,16 @@ impl Workspace {
         })
     }
 
-    pub(super) fn stage_bridge(
+    pub(super) fn stage_chatgpt(
         &self,
-        directory: &BridgeDirectory,
+        directory: &ChatgptDirectory,
         context: &str,
         attempt: Uuid,
         uid: u32,
     ) -> Result<()> {
         let login = directory.read_login(uid)?;
-        self.stage_bridge_redaction(attempt, &login)?;
-        let link = self.bridge_link(context)?;
+        self.stage_chatgpt_redaction(attempt, &login)?;
+        let link = self.chatgpt_link(context)?;
         let target = Path::new(CONTAINER_CREDENTIAL);
         match fs::symlink_metadata(&link) {
             Ok(metadata) => ensure!(
@@ -382,7 +382,7 @@ impl Workspace {
         Ok(())
     }
 
-    fn bridge_link(&self, context: &str) -> Result<PathBuf> {
+    fn chatgpt_link(&self, context: &str) -> Result<PathBuf> {
         files::name(context)?;
         let state = files::directory(
             &self.private,
@@ -392,8 +392,8 @@ impl Workspace {
         Ok(state.join(CREDENTIAL))
     }
 
-    pub(super) fn forget_bridge_link(&self, context: &str) -> Result<()> {
-        let link = self.bridge_link(context)?;
+    pub(super) fn forget_chatgpt_link(&self, context: &str) -> Result<()> {
+        let link = self.chatgpt_link(context)?;
         match fs::symlink_metadata(&link) {
             Ok(metadata) => {
                 if metadata.is_symlink() && fs::read_link(&link)? == Path::new(CONTAINER_CREDENTIAL)

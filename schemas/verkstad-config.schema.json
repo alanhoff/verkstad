@@ -236,7 +236,7 @@
           "properties": {
             "kind": {
               "type": "string",
-              "const": "bridge"
+              "const": "chatgpt"
             }
           },
           "additionalProperties": false,

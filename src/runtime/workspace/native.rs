@@ -8,7 +8,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const BRIDGE_REDACTION: &str = "bridge-redaction.json";
+const CHATGPT_REDACTION: &str = "chatgpt-redaction.json";
 
 fn credential_values(auth: &Value) -> impl Iterator<Item = &str> {
     [
@@ -165,8 +165,8 @@ impl Workspace {
         self.credential_redactor_with_refresh(provider, attempt, None)
     }
 
-    pub(super) fn stage_bridge_redaction(&self, attempt: Uuid, login: &Value) -> Result<()> {
-        let path = job(attempt).join("credential").join(BRIDGE_REDACTION);
+    pub(super) fn stage_chatgpt_redaction(&self, attempt: Uuid, login: &Value) -> Result<()> {
+        let path = job(attempt).join("credential").join(CHATGPT_REDACTION);
         let secrets: Vec<_> = credential_values(login).collect();
         files::seed(&self.private, &path, &serde_json::to_vec(&secrets)?)
     }
@@ -184,10 +184,10 @@ impl Workspace {
             let auth: Value = serde_json::from_slice(&files::read(&self.private, &cred_rel)?)?;
             secrets.extend(credential_values(&auth).map(str::to_owned));
         }
-        let bridge = dir.join(BRIDGE_REDACTION);
-        if self.private.join(&bridge).try_exists()? {
+        let managed = dir.join(CHATGPT_REDACTION);
+        if self.private.join(&managed).try_exists()? {
             let initial: Vec<String> =
-                serde_json::from_slice(&files::read(&self.private, &bridge)?)?;
+                serde_json::from_slice(&files::read(&self.private, &managed)?)?;
             secrets.extend(initial);
         }
         if let Some(auth) = refreshed {
@@ -207,7 +207,7 @@ impl Workspace {
             let dir = files::directory(&self.private, &parent, false)?;
             remove_file_if_any(&dir, credential_file(provider))?;
             if provider == Provider::Codex {
-                remove_file_if_any(&dir, BRIDGE_REDACTION)?;
+                remove_file_if_any(&dir, CHATGPT_REDACTION)?;
             }
         }
         Ok(())

@@ -38,7 +38,16 @@ fn read(db: &Connection, hash: &str) -> Result<LoadedConfig> {
         sha256(&serde_json::to_vec(&snapshot)?) == hash,
         "stored configuration checksum differs from {hash}"
     );
-    let main = serde_json::from_value(snapshot["config"].clone())?;
+    let mut config = snapshot["config"].clone();
+    // The retired mode is only decoded after verifying the original revision hash.
+    if let Some(profiles) = config.get_mut("profiles").and_then(Value::as_object_mut) {
+        for profile in profiles.values_mut() {
+            if profile["auth"]["kind"] == "bridge" {
+                profile["auth"]["kind"] = json!("chatgpt");
+            }
+        }
+    }
+    let main = serde_json::from_value(config)?;
     let roles = serde_json::from_value(snapshot["roles"].clone())?;
     let workflows = serde_json::from_value(snapshot["workflows"].clone())?;
     let mcp_servers = serde_json::from_value(snapshot["mcp_servers"].clone())?;

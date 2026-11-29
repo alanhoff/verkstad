@@ -1,5 +1,7 @@
 //! Docker observations and mutations for a single local daemon.
+mod login;
 mod sandbox;
+pub(crate) use login::profile_login;
 pub(super) use sandbox::SetupSpec;
 
 use super::workspace::JobMount;
@@ -216,7 +218,7 @@ pub struct JobSpec {
     pub network_disabled: bool,
     pub extra_mounts: Vec<JobMount>,
     pub workflow_mounts: Vec<WorkflowVolume>,
-    pub(crate) codex_bridge: Option<crate::config::bridge::BridgeDirectory>,
+    pub(crate) codex_auth: Option<crate::config::chatgpt::ChatgptDirectory>,
 }
 
 impl JobSpec {
@@ -233,8 +235,8 @@ impl JobSpec {
             &self.extra_mounts,
         );
         // Keep the fingerprints of existing in-flight turns valid after upgrade.
-        let encoded = match &self.codex_bridge {
-            Some(bridge) => serde_json::to_vec(&(standard, &self.workflow_mounts, bridge))?,
+        let encoded = match &self.codex_auth {
+            Some(directory) => serde_json::to_vec(&(standard, &self.workflow_mounts, directory))?,
             None if self.workflow_mounts.is_empty() => serde_json::to_vec(&standard)?,
             None => serde_json::to_vec(&(standard, &self.workflow_mounts))?,
         };
@@ -304,22 +306,22 @@ impl JobSpec {
         // Redirect before the provider starts. Docker drains both output streams independently
         // of supervisor lifetime, and the regular file supplies EOF after the last input byte.
         let prompt = format!("/workspace/jobs/{}/prompt.txt", identity.attempt);
-        if let Some(bridge) = &self.codex_bridge {
-            use crate::config::bridge::CONTAINER_DIRECTORY;
+        if let Some(directory) = &self.codex_auth {
+            use crate::config::chatgpt::CONTAINER_DIRECTORY;
             ensure!(
                 destinations.contains(prompt.as_str())
                     && self.env.get("CODEX_HOME").is_some_and(|home| {
                         home.starts_with("/workspace/state/codex/")
                             && destinations.contains(home.as_str())
                     }),
-                "Codex bridge mount requires a Codex agent job"
+                "ChatGPT credential mount requires a Codex agent job"
             );
-            bridge.open_credential(uid.parse()?)?;
+            directory.open_credential(uid.parse()?)?;
             ensure!(
                 destinations.insert(CONTAINER_DIRECTORY),
-                "duplicate Codex bridge mount target"
+                "duplicate ChatGPT credential mount target"
             );
-            mounts.push(bind(&bridge.0, CONTAINER_DIRECTORY, false)?);
+            mounts.push(bind(&directory.0, CONTAINER_DIRECTORY, false)?);
         }
         let (entrypoint, cmd) = if destinations.contains(prompt.as_str()) {
             let mut args = vec![prompt];
@@ -679,7 +681,7 @@ mod tests {
             network_disabled: false,
             extra_mounts: Vec::new(),
             workflow_mounts: Vec::new(),
-            codex_bridge: None,
+            codex_auth: None,
         };
         let established = serde_json::to_vec(&(
             &job.workspace,

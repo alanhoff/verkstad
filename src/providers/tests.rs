@@ -18,7 +18,7 @@ fn lines(events: &[Value]) -> Vec<u8> {
 }
 
 #[test]
-fn bridge_selects_file_credentials_on_initial_and_resumed_invocations() -> Result<()> {
+fn chatgpt_selects_file_credentials_on_initial_and_resumed_invocations() -> Result<()> {
     let mut profile = config().profiles["codex"].clone();
     for resume in [None, Some(SESSION)] {
         let args = prepare(&profile, Uuid::new_v4(), resume, "", &[], "")?;
@@ -28,7 +28,7 @@ fn bridge_selects_file_credentials_on_initial_and_resumed_invocations() -> Resul
                 .any(|arg| arg.starts_with("cli_auth_credentials_store="))
         );
     }
-    profile.auth = ProfileAuth::Bridge {};
+    profile.auth = ProfileAuth::Chatgpt {};
     for resume in [None, Some(SESSION)] {
         let args = prepare(&profile, Uuid::new_v4(), resume, "", &[], "")?;
         assert!(

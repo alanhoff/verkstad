@@ -1,7 +1,7 @@
 //! Probe the configured image's own CLI without mounting a workspace or passing authentication.
 use super::{engine::Engine, workspace};
 use crate::{
-    config::{Profile, ProfileAuth, Provider, bridge::BridgeDirectory},
+    config::{Profile, ProfileAuth, Provider, chatgpt::ChatgptDirectory},
     providers,
 };
 use anyhow::{Context, Result, ensure};
@@ -15,13 +15,19 @@ use bollard::{
 };
 use futures_util::TryStreamExt;
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 use tokio::time::timeout;
 use uuid::Uuid;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
-pub(crate) async fn probe(engine: &Engine, docker_host: &str, profile: &Profile) -> Result<Value> {
+pub(crate) async fn probe(
+    engine: &Engine,
+    docker_host: &str,
+    profile: &Profile,
+    name: &str,
+    database: &Path,
+) -> Result<Value> {
     let image = engine.provider_image(&profile.image).await?;
     let provider = profile.provider.name();
     ensure!(
@@ -47,14 +53,18 @@ pub(crate) async fn probe(engine: &Engine, docker_host: &str, profile: &Profile)
                 .await??;
             json!({"kind":"state_directory","credential_file_valid":true})
         }
-        ProfileAuth::Bridge {} => {
-            tokio::task::spawn_blocking(|| {
-                BridgeDirectory::for_supervisor()?
+        ProfileAuth::Chatgpt {} => {
+            let directory = ChatgptDirectory::for_profile(database, name);
+            tokio::task::spawn_blocking(move || {
+                directory
                     .read_login(rustix::process::geteuid().as_raw())
                     .map(drop)
             })
-            .await??;
-            json!({"kind":"bridge","credential_file_valid":true})
+            .await?
+            .with_context(|| format!(
+                "ChatGPT login unavailable for profile {name}; stop the supervisor and run verkstad profile login {name}"
+            ))?;
+            json!({"kind":"chatgpt","credential_file_valid":true})
         }
     };
     let attempt = Uuid::new_v4();

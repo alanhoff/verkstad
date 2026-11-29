@@ -188,9 +188,9 @@ pub async fn finish(
     let logs = coord.engine.logs(&identity, &c.id).await?;
     let job = a.id.parse()?;
     let provider = run.session.provider;
-    let refreshed = if let Some(bridge) = &run.codex_bridge {
+    let refreshed = if let Some(directory) = &run.codex_auth {
         let uid = std::fs::metadata(&ws.root)?.uid();
-        bridge.read_document(uid).ok()
+        directory.read_document(uid).ok()
     } else {
         None
     };
@@ -205,7 +205,7 @@ pub async fn finish(
         match ws.read_job_file(job, "last-message.md") {
             Ok(bytes) => {
                 let message = scrub(&String::from_utf8_lossy(&bytes));
-                if run.codex_bridge.is_some() {
+                if run.codex_auth.is_some() {
                     ws.write_job_file(job, "last-message.md", message.as_bytes())?;
                 }
                 Some(message)

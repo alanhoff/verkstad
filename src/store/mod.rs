@@ -15,6 +15,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/0001_initial.sql"),
     include_str!("../../migrations/0002_sandbox_steps.sql"),
     include_str!("../../migrations/0003_codex_bridge.sql"),
+    include_str!("../../migrations/0004_codex_chatgpt.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -359,6 +360,25 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     let applied = verify_migrations(&tx)?;
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(applied) {
         let version = i64::try_from(index + 1)?;
+        if version == 4 {
+            let blocked: Option<String> = tx.query_row(
+                "SELECT group_concat(a.id, ', ') FROM attempts a
+                 WHERE a.codex_bridge_directory IS NOT NULL
+                   AND (a.ended_at_ms IS NULL OR EXISTS (
+                       SELECT 1 FROM job_cleanup c
+                       WHERE c.attempt_id=a.id AND c.cleaned_at_ms IS NULL
+                   ))",
+                [],
+                |row| row.get(0),
+            )?;
+            if let Some(attempts) = blocked {
+                bail!(
+                    "cannot upgrade: bridge attempts or their cleanup are unfinished: {attempts}. \
+                     Run the previous Verkstad release with the old auth configuration and workflows: [], \
+                     let it reconcile and clean up those turns, then stop it before retrying"
+                );
+            }
+        }
         tx.execute_batch(sql)
             .with_context(|| format!("apply migration {version}"))?;
         tx.execute(

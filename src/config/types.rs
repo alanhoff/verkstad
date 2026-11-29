@@ -231,7 +231,7 @@ pub enum ProfileAuth {
         strategy: CredentialStrategy,
         refresh_writes: bool,
     },
-    Bridge {},
+    Chatgpt {},
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

@@ -39,6 +39,11 @@ enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Manage a configured provider profile.
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
     /// Check sources, storage, images and provider CLIs.
     Doctor {
         /// Repair missing structure in the configured work sources.
@@ -74,6 +79,12 @@ enum ConfigCommand {
     Validate,
     /// Install changed configuration in the running supervisor.
     Reload,
+}
+
+#[derive(Subcommand)]
+enum ProfileCommand {
+    /// Sign a Codex ChatGPT profile in using a device code.
+    Login { profile: String },
 }
 
 fn default_config_path() -> Result<PathBuf> {
@@ -184,6 +195,15 @@ impl Cli {
             Command::Doctor { fix, ref profile } => {
                 self.doctor(&loaded, env, fix, profile.as_deref()).await
             }
+            Command::Profile {
+                command: ProfileCommand::Login { ref profile },
+            } => {
+                crate::runtime::engine::profile_login(&loaded.main, profile).await?;
+                self.output(
+                    &format!("Saved ChatGPT login for profile {profile}"),
+                    json!({"profile":profile,"auth":"chatgpt"}),
+                )
+            }
             _ => unreachable!(),
         }
     }
@@ -282,6 +302,8 @@ impl Cli {
                             &engine,
                             &loaded.main.runtime.docker_host,
                             settings,
+                            name,
+                            &storage.database,
                         )
                         .await?,
                     );

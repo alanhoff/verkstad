@@ -1,4 +1,4 @@
-use super::{Config, ProfileAuth, bridge::BridgeDirectory, resolve};
+use super::{Config, ProfileAuth, chatgpt::profiles_root, resolve};
 use anyhow::{Context, Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -129,6 +129,7 @@ impl SandboxConfig {
             cfg.storage.workspace_root.clone(),
             cfg.storage.database.clone(),
             cfg.storage.database.with_added_extension("evidence"),
+            profiles_root(&cfg.storage.database),
             PathBuf::from(socket),
         ];
         protected.extend(env_file.map(Path::to_owned));
@@ -137,22 +138,9 @@ impl SandboxConfig {
                 .values()
                 .filter_map(|profile| match &profile.auth {
                     ProfileAuth::StateDirectory { path, .. } => Some(path.clone()),
-                    ProfileAuth::Env { .. } | ProfileAuth::Bridge {} => None,
+                    ProfileAuth::Env { .. } | ProfileAuth::Chatgpt {} => None,
                 }),
         );
-        let bridge_enabled = cfg
-            .profiles
-            .values()
-            .any(|p| matches!(p.auth, ProfileAuth::Bridge {}));
-        let bridge = BridgeDirectory::for_supervisor();
-        if bridge_enabled {
-            protected.push(bridge?.0);
-        } else if let Ok(directory) = bridge
-            && directory.0.exists()
-        {
-            // A credential stays protected when a reload disables bridge authentication.
-            protected.push(directory.0);
-        }
         for path in &mut protected {
             *path = resolve(Path::new("/"), path)?;
         }

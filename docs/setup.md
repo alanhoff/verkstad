@@ -169,26 +169,25 @@ Keep source and git credentials on the supervisor host. CSV itself needs no toke
 
 Workflows can name different credential variables. If they need separate job or git permissions, run them in separate installations. Give each its own config, private environment file and scoped credentials. Use separate `storage.database` and `storage.workspace_root` paths and separate `gateway.listen` addresses with matching `gateway.container_url` values. Set source scopes and filters so no issue matches both installations. Each supervisor only checks for overlapping workflows within its own installation.
 
-### Codex bridge authentication
+### Codex ChatGPT authentication
 
-Choose `auth: {kind: bridge}` under `profiles.codex` to use the supervisor user's file-based ChatGPT login. This mode uses the Codex provider and skips its API-key binding. The API-key mode remains the default in generated configurations.
+Use `auth: {kind: chatgpt}` under a Codex profile to sign in with a ChatGPT account instead of an API key. Codex uses the account's plan and workspace permissions. Generated configurations still default to API-key auth. Verkstad does not use or modify the host's Codex login.
 
-1. On the Docker host, sign in to Codex with ChatGPT as the supervisor user. Use a host Codex CLI that follows auth-file symlinks when refreshing, such as the `0.172.0` version pinned by the provider image. Select `cli_auth_credentials_store = "file"` in the host Codex configuration and confirm that `~/.codex/auth.json` is a regular file.
-2. During one-time setup, with Codex and bridge turns stopped, move the file into a private subdirectory. Run these commands in order if `verkstad-auth/auth.json` does not exist yet.
+**Upgrading from `bridge`:** Use the previous Verkstad release with the old auth configuration and set `workflows: []` to stop new work. Run it to reconcile any unfinished bridge turns and their cleanup, then stop it before opening the installation with the new binary. If migration reports blocking turn IDs, it has not changed the database; use the previous release to finish reconciliation and cleanup, then retry. Replace `bridge` with `chatgpt` in the YAML, and restore your workflow list before restarting. The upgrade does not import the old login or change any host Codex files.
 
-   ```sh
-   cd ~/.codex
-   install -d -m 700 verkstad-auth
-   chmod 600 auth.json
-   mv -i auth.json verkstad-auth/auth.json
-   ln -s verkstad-auth/auth.json auth.json
+1. Enable [device code login](https://learn.chatgpt.com/docs/auth#preferred-device-code-authentication-beta) in ChatGPT security settings, or have your workspace admin enable it.
+2. Stop the supervisor. Set the profile's auth in the selected configuration:
+
+   ```yaml
+   profiles:
+     codex:
+       auth: {kind: chatgpt}
    ```
 
-3. Replace the Codex profile's `auth` block with `auth: {kind: bridge}`. Run `verkstad doctor --profile codex` before starting the supervisor. The credential directory must be visible to the Docker daemon and writable by the UID used by jobs.
+3. As the supervisor user, run `verkstad profile login codex`. Use `--config PATH` if needed, and replace `codex` with the profile ID if it differs. The configured Codex image prints a URL and one-time code. Open the URL in a browser and approve the login for the intended account and workspace.
+4. Once the command reports that the login was saved, run `verkstad doctor --profile codex` and start the supervisor. To sign in again, stop the supervisor first and repeat `profile login`. An unsuccessful or cancelled sign-in leaves the previous stored login in place.
 
-Bridge turns share the dedicated `~/.codex/verkstad-auth` directory read-write. Codex can atomically replace the credential there while continuing to store each turn's configuration and sessions in its own `CODEX_HOME`. Use bridge mode for trusted workflows because job processes can read and change the shared login. One supervisor queues its bridge turns. Use the same login from host Codex or another supervisor between bridge turns to avoid concurrent refresh requests.
-
-To sign out of the shared login, stop bridge turns and run `codex logout` with `CODEX_HOME` set to the dedicated backing directory and file storage selected. Signing out through the usual Codex home can remove the symlink while leaving the backing file on disk. Restore the symlink and sign in again before resuming bridge turns. To return to API-key auth, restore the original `auth` block and provide the configured key. After existing bridge turns finish, replace the host symlink with the backing file to restore the usual host layout.
+Each profile has a separate login at `<database-path>.profiles/<profile-id>/auth.json`. Codex writes refreshes there while keeping each issue's configuration and sessions separate. Verkstad queues turns that share a login, while other profiles can run concurrently. Use this mode only for trusted workflows: processes in a turn can read and change that profile's login.
 
 ## Commands during a run
 

@@ -1,4 +1,4 @@
-pub(crate) mod bridge;
+pub(crate) mod chatgpt;
 mod defaults;
 mod environment;
 mod filter;

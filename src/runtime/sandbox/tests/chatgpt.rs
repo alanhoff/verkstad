@@ -1,11 +1,11 @@
 use super::*;
 use crate::{
-    config::{Config, ProfileAuth, bridge::test_login},
+    config::{Config, ProfileAuth, chatgpt::test_login},
     runtime::workspace::files,
 };
 use serde_json::Value;
 
-const BRIDGE_JOB: &str = r#"#!/bin/sh
+const CHATGPT_JOB: &str = r#"#!/bin/sh
 set -eu
 test -z "${CODEX_API_KEY-}${OPENAI_API_KEY-}"
 test "$(readlink "$CODEX_HOME/auth.json")" = /home/verkstad/.codex-auth/auth.json
@@ -33,7 +33,7 @@ case " $* " in
 esac
 mkdir -p "$CODEX_HOME/sessions"
 printf '{"type":"session_meta","payload":{"id":"%s"},"message":"%s"}\n' "$native" "$message" \
-    > "$CODEX_HOME/sessions/rollout-bridge-$native.jsonl"
+    > "$CODEX_HOME/sessions/rollout-chatgpt-$native.jsonl"
 while [ "$#" -gt 1 ] && [ "$1" != -o ]; do shift; done
 test "$1" = -o
 printf '%s\n' "$message" > "$2"
@@ -46,25 +46,16 @@ while [ ! -f /workspace/artifacts/release ]; do sleep 0.05; done
 
 #[tokio::test]
 #[ignore = "requires a local Docker daemon and the Docker CLI"]
-async fn codex_bridge_shares_atomic_refreshes_across_supervisor_restart() -> Result<()> {
+async fn codex_chatgpt_shares_atomic_refreshes_across_supervisor_restart() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let host = temp.path().join("host");
-    fs::create_dir(&host)?;
-    let bridge = test_login(&host)?;
-    fs::write(
-        host.join(".codex/config.toml"),
-        "private host configuration",
-    )?;
-    let host_auth = host.join(".codex/auth.json");
-
     let context = tempfile::tempdir()?;
-    let tag = format!("verkstad-bridge-probe-{}", Uuid::new_v4().simple());
-    build_images(context.path(), &tag, &["codex"], BRIDGE_JOB)?;
+    let tag = format!("verkstad-chatgpt-probe-{}", Uuid::new_v4().simple());
+    build_images(context.path(), &tag, &["codex"], CHATGPT_JOB)?;
     let path = temp.path().join("verkstad.yaml");
     write_defaults(&path, SourceType::Csv, None, None)?;
     let mut settings: Config = serde_saphyr::from_str(&fs::read_to_string(&path)?)?;
     let profile = settings.profiles.get_mut("codex").unwrap();
-    profile.auth = ProfileAuth::Bridge {};
+    profile.auth = ProfileAuth::Chatgpt {};
     profile.image = format!("{tag}:codex");
     profile.executable = "/usr/local/bin/probe-job".into();
     fs::write(&path, serde_saphyr::to_string(&settings)?)?;
@@ -79,12 +70,14 @@ async fn codex_bridge_shares_atomic_refreshes_across_supervisor_restart() -> Res
 
     let engine = Engine::connect(&cfg.main.runtime.docker_host).await?;
     let storage = &cfg.main.storage;
+    let login = test_login(&storage.database, "codex")?;
+    let auth = login.0.join("auth.json");
     let store = Store::open(&storage.database, &storage.workspace_root).await?;
     let coord = Coordinator::open(store, engine.clone(), &cfg).await?;
-    let issue = claim(&coord, &cfg, "bridge").await?;
-    let first = admission::admit_with_bridge(&coord.store, &cfg, 0, || Ok(bridge.clone()))
+    let issue = claim(&coord, &cfg, "chatgpt").await?;
+    let first = admission::admit_next(&coord.store, &cfg, 0)
         .await?
-        .context("admit the first bridge turn")?;
+        .context("admit the first ChatGPT turn")?;
     let output = first.workspace_path.join("artifacts");
     jobs::launch(&coord, &cfg, &env, &first, 0).await?;
     coord.store.close().await?;
@@ -94,11 +87,10 @@ async fn codex_bridge_shares_atomic_refreshes_across_supervisor_restart() -> Res
     let first = admission::list_live(&coord.store)
         .await?
         .pop()
-        .context("recover bridge turn")?;
-    assert_eq!(first.codex_bridge.as_ref(), Some(&bridge));
+        .context("recover ChatGPT turn")?;
+    assert_eq!(first.codex_auth.as_ref(), Some(&login));
     run_turn(&coord, &cfg, &env, &first, &output, Some("delivery-agent")).await?;
-    let rotated = fs::read_to_string(&host_auth)?;
-    assert!(host_auth.is_symlink());
+    let rotated = fs::read_to_string(&auth)?;
     assert!(rotated.contains("rotated-access-token"));
     let files = first.workspace_path.join("jobs").join(&first.id);
     let metadata: Value = serde_json::from_slice(&fs::read(files.join("metadata.json"))?)?;
@@ -134,17 +126,17 @@ async fn codex_bridge_shares_atomic_refreshes_across_supervisor_restart() -> Res
         !private
             .join("jobs")
             .join(&first.id)
-            .join("credential/bridge-redaction.json")
+            .join("credential/chatgpt-redaction.json")
             .exists()
     );
 
     let host_refresh = rotated.replace("rotated-access-token", "host-access-token");
-    files::write(&bridge.0, Path::new("auth.json"), host_refresh.as_bytes())?;
+    files::write(&login.0, Path::new("auth.json"), host_refresh.as_bytes())?;
     fs::remove_file(output.join("result"))?;
     fs::remove_file(output.join("release"))?;
-    let second = admission::admit_with_bridge(&coord.store, &cfg, 1, || Ok(bridge.clone()))
+    let second = admission::admit_next(&coord.store, &cfg, 1)
         .await?
-        .context("admit the resumed bridge turn")?;
+        .context("admit the resumed ChatGPT turn")?;
     run_turn(&coord, &cfg, &env, &second, &output, None).await?;
     let final_message = second
         .workspace_path
@@ -156,7 +148,7 @@ async fn codex_bridge_shares_atomic_refreshes_across_supervisor_restart() -> Res
         "resumed with host refresh"
     );
     cleanup_test_issue(&coord, &cfg, &env, issue).await?;
-    assert_eq!(fs::read_to_string(host_auth)?, host_refresh);
+    assert_eq!(fs::read_to_string(auth)?, host_refresh);
     coord.store.close().await?;
     Ok(())
 }

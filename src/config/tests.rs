@@ -6,17 +6,17 @@ use tempfile::tempdir;
 const SAMPLE: &str = include_str!("../../config/verkstad.yaml");
 
 #[test]
-fn bridge_auth_is_codex_only_and_protects_its_host_directory() -> Result<()> {
+fn chatgpt_auth_is_codex_only_and_protects_profile_storage() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("verkstad.yaml");
     write_defaults(&path, SourceType::Csv, None, None)?;
     let mut settings: Config = read_yaml(&path)?;
-    settings.profiles.get_mut("codex").unwrap().auth = ProfileAuth::Bridge {};
+    settings.profiles.get_mut("codex").unwrap().auth = ProfileAuth::Chatgpt {};
     fs::write(&path, serde_saphyr::to_string(&settings)?)?;
     let config = LoadedConfig::load(&path)?;
     assert!(matches!(
         config.main.profiles["codex"].auth,
-        ProfileAuth::Bridge {}
+        ProfileAuth::Chatgpt {}
     ));
     fs::write(
         dir.path().join(".env"),
@@ -24,11 +24,12 @@ fn bridge_auth_is_codex_only_and_protects_its_host_directory() -> Result<()> {
     )?;
     config.validate_environment(&Environment::load(&dir.path().join(".env"))?)?;
 
-    let home = bridge::BridgeDirectory::for_supervisor()?.0;
+    let profiles = chatgpt::profiles_root(&config.main.storage.database);
+    fs::create_dir_all(&profiles)?;
     let sandbox = SandboxConfig {
         setup: Vec::new(),
         volumes: vec![WorkflowVolume::Bind {
-            source: home.parent().and_then(Path::parent).unwrap().to_owned(),
+            source: profiles,
             target: "/mnt/host".into(),
             read_only: true,
         }],
@@ -47,7 +48,7 @@ fn bridge_auth_is_codex_only_and_protects_its_host_directory() -> Result<()> {
         format!("{:#}", LoadedConfig::load(&path).unwrap_err())
             .contains("requires the Codex provider")
     );
-    assert!(serde_saphyr::from_str::<ProfileAuth>("kind: bridge\npath: /tmp\n").is_err());
+    assert!(serde_saphyr::from_str::<ProfileAuth>("kind: chatgpt\npath: /tmp\n").is_err());
     Ok(())
 }
 

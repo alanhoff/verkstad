@@ -7,7 +7,7 @@ use crate::{
 use std::{fs, path::Path, process::Command, time::Duration};
 use tokio::time::{sleep, timeout};
 
-mod bridge;
+mod chatgpt;
 
 const DOCKERFILE: &str = r#"
 FROM busybox:1.37.0

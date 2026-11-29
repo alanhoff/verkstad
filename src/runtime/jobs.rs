@@ -10,7 +10,8 @@ use super::engine::{JobSpec, ProviderImage};
 use super::sandbox;
 use super::workspace::{PreparedWorkspace, Workspace};
 use crate::config::{
-    Environment, LoadedConfig, Profile, ProfileAuth, Provider, bridge::BridgeDirectory,
+    Environment, LoadedConfig, Profile, ProfileAuth, Provider,
+    chatgpt::{AUTH_ENV, ChatgptDirectory},
 };
 use crate::domain::{IssueSnapshot, sha256};
 use crate::providers::{self, GATEWAY_TOKEN_ENV};
@@ -48,7 +49,7 @@ struct Launch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile_auth: Option<ProfileAuth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    codex_bridge: Option<BridgeDirectory>,
+    codex_auth: Option<ChatgptDirectory>,
 }
 
 async fn load(store: &Store, id: &str) -> Result<Option<Launch>> {
@@ -158,7 +159,7 @@ fn configured_environment(
     for (name, binding) in profile.environment.iter().chain(
         match &profile.auth {
             ProfileAuth::Env { env } => Some(env),
-            ProfileAuth::StateDirectory { .. } | ProfileAuth::Bridge {} => None,
+            ProfileAuth::StateDirectory { .. } | ProfileAuth::Chatgpt {} => None,
         }
         .into_iter()
         .flatten(),
@@ -172,10 +173,10 @@ fn configured_environment(
         );
         vars.insert(name.clone(), resolved.into());
     }
-    if matches!(profile.auth, ProfileAuth::Bridge {}) {
-        // Docker also inherits image ENV defaults. Empty overrides keep those keys out of Codex auth.
-        vars.insert("CODEX_API_KEY".into(), String::new());
-        vars.insert("OPENAI_API_KEY".into(), String::new());
+    if matches!(profile.auth, ProfileAuth::Chatgpt {}) {
+        for name in AUTH_ENV {
+            vars.insert(name.into(), String::new());
+        }
     }
     Ok(vars)
 }
@@ -321,21 +322,21 @@ async fn materialize(
     if let Some(auth) = recorded.as_ref().and_then(|run| run.profile_auth.as_ref()) {
         profile.auth = auth.clone();
     }
-    if a.codex_bridge.is_some() {
+    if a.codex_auth.is_some() {
         ensure!(
             profile.provider == Provider::Codex,
-            "Codex bridge turn requires a Codex profile"
+            "ChatGPT authentication requires a Codex profile"
         );
-        profile.auth = ProfileAuth::Bridge {};
+        profile.auth = ProfileAuth::Chatgpt {};
     }
     ensure!(
-        matches!(profile.auth, ProfileAuth::Bridge {}) == a.codex_bridge.is_some(),
+        matches!(profile.auth, ProfileAuth::Chatgpt {}) == a.codex_auth.is_some(),
         "the turn was admitted with a different authentication mode"
     );
     if let Some(run) = recorded {
         ensure!(
-            run.codex_bridge == a.codex_bridge,
-            "bridge mount differs from the admitted turn"
+            run.codex_auth == a.codex_auth,
+            "ChatGPT credential mount differs from the admitted turn"
         );
         cleanup::track(&coord.store, a, profile.provider).await?;
         let workspace = ws.prepare(
@@ -428,7 +429,7 @@ async fn create_launch(
             .or(cfg.main.runtime.default_job_timeout_seconds),
         persistent_home: workspace.persistent_home,
         profile_auth: Some(profile.auth.clone()),
-        codex_bridge: a.codex_bridge.clone(),
+        codex_auth: a.codex_auth.clone(),
     };
     let attempt = a.clone();
     let copy = run.clone();
@@ -527,8 +528,12 @@ async fn launch_bound(
     };
     let token = gateway_token(&coord.store, &a.id).await?;
     let metadata = std::fs::metadata(&ws.root)?;
-    if let Some(bridge) = &run.codex_bridge {
-        ws.stage_bridge(bridge, &run.session.id, a.id.parse()?, metadata.uid())?;
+    if let Some(directory) = &run.codex_auth {
+        ws.stage_chatgpt(directory, &run.session.id, a.id.parse()?, metadata.uid())
+            .with_context(|| format!(
+                "ChatGPT login unavailable for profile {}; stop the supervisor and run verkstad profile login {}",
+                a.profile_id, a.profile_id
+            ))?;
     }
     ws.stage(&mut prepared, &run.prompt, &gitconfig(cfg, env, &token)?)?;
     let mut environment = configured_environment(&profile, env, prepared.environment)?;
@@ -549,7 +554,7 @@ async fn launch_bound(
         network_disabled: false,
         extra_mounts: prepared.mounts,
         workflow_mounts,
-        codex_bridge: run.codex_bridge,
+        codex_auth: run.codex_auth,
     };
     coord.ensure_started(a, &job, now).await
 }
