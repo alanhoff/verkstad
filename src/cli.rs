@@ -70,6 +70,8 @@ enum Command {
         #[arg(long)]
         follow: bool,
     },
+    /// Open a fresh interactive shell in a running turn.
+    Shell { attempt: String },
     /// Copy files to or from a turn or retained issue workspace.
     Cp {
         #[arg(long, conflicts_with = "turn", required_unless_present = "turn")]
@@ -264,6 +266,16 @@ impl Cli {
                     ),
                     report,
                 );
+            }
+            Command::Shell { attempt } => {
+                use std::io::IsTerminal;
+                anyhow::ensure!(!self.json, "shell does not support --json");
+                anyhow::ensure!(
+                    std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+                    "shell requires an interactive input and output terminal"
+                );
+                let attempt = crate::operator::resolve_turn(config_path, attempt).await?;
+                return crate::control::shell(config_path, attempt).await;
             }
             Command::Logs {
                 attempt,

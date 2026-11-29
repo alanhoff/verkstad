@@ -19,7 +19,14 @@ use uuid::Uuid;
 
 const HELPER: &str = "/usr/local/bin/verkstad-shell-helper";
 
-pub(crate) async fn serve(stream: &mut UnixStream, store: &Store, attempt: Uuid) -> Result<()> {
+pub(crate) async fn serve(
+    stream: &mut UnixStream,
+    store: &Store,
+    attempt: Uuid,
+    rows: u16,
+    columns: u16,
+) -> Result<()> {
+    ensure!(rows > 0 && columns > 0, "terminal size must be nonzero");
     let id = attempt.to_string();
     let (installation, issue, name, docker, revision, image): (String,String,String,String,String,String) = store.call(move |db| {
         Ok(db.query_row("SELECT (SELECT id FROM installation WHERE singleton=1), issue_id,container_name,docker_id,config_revision,image_digest FROM attempts WHERE id=? AND state='running'", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?)
@@ -128,6 +135,8 @@ pub(crate) async fn serve(stream: &mut UnixStream, store: &Store, attempt: Uuid)
         source: &receipt_source,
         generation: &generation,
         image: &image,
+        rows,
+        columns,
     };
     armed_relay(stream, ctx, &mut output, &mut input).await
 }
@@ -182,6 +191,8 @@ struct ArmContext<'a> {
     source: &'a Path,
     generation: &'a str,
     image: &'a str,
+    rows: u16,
+    columns: u16,
 }
 async fn armed_relay<S, W>(
     stream: &mut UnixStream,
@@ -240,7 +251,8 @@ where
         db.execute("INSERT INTO shell_receipt_keys(session_id,secret) VALUES(?,?)", rusqlite::params![session.to_string(),secret.as_slice()])?;
         Ok(crate::runtime::shell_receipt::Spec { identity:crate::runtime::shell_receipt::Identity { session,attempt:row.0.parse()?,container:row.1,generation:row.2,exec:row.3 }, key:hex::encode(secret), directory:crate::runtime::workspace::SHELL_RECEIPT_TARGET.into() })
     }).await?;
-    let arm = serde_json::json!({"type":"arm","rows":12,"columns":40,"receipt":spec});
+    let arm =
+        serde_json::json!({"type":"arm","rows":ctx.rows,"columns":ctx.columns,"receipt":spec});
     tokio::time::timeout(
         Duration::from_secs(5),
         input.write_all(format!("{arm}\n").as_bytes()),

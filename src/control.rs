@@ -1,4 +1,5 @@
 mod location;
+mod shell;
 use crate::scheduler::waits::{Control, ControlOutcome, apply_control};
 use crate::store::Store;
 use anyhow::{Context, Result, bail, ensure};
@@ -33,6 +34,10 @@ enum Request {
     },
     Shell {
         attempt: Uuid,
+        #[serde(default = "default_rows")]
+        rows: u16,
+        #[serde(default = "default_columns")]
+        columns: u16,
     },
     Import {
         issue: Uuid,
@@ -46,6 +51,13 @@ enum Request {
     RecoverImport {
         operation: Uuid,
     },
+}
+
+fn default_rows() -> u16 {
+    24
+}
+fn default_columns() -> u16 {
+    80
 }
 
 pub(crate) enum Admin {
@@ -149,10 +161,20 @@ impl Socket {
                         }
                         return Ok(());
                     }
-                    Ok(Request::Shell { attempt }) => {
+                    Ok(Request::Shell {
+                        attempt,
+                        rows,
+                        columns,
+                    }) => {
                         let _permit = live_slots.try_acquire().context("too many live sessions")?;
-                        if let Err(error) =
-                            crate::runtime::shell_access::serve(&mut stream, store, attempt).await
+                        if let Err(error) = crate::runtime::shell_access::serve(
+                            &mut stream,
+                            store,
+                            attempt,
+                            rows,
+                            columns,
+                        )
+                        .await
                         {
                             let event = serde_json::json!({"event":"error", "message":env.redact(&format!("{error:#}"))});
                             let _ = stream.write_all(format!("{event}\n").as_bytes()).await;
@@ -375,6 +397,10 @@ async fn stage_import_at(
     crate::runtime::maintenance::stage(&bytes[..], directory, IMPORT_LIMIT)
 }
 
+pub(crate) async fn shell(config: &Path, attempt: Uuid) -> Result<()> {
+    shell::run(config, attempt).await
+}
+
 pub(crate) async fn follow(config: &Path, attempt: Uuid, tail: usize, json: bool) -> Result<()> {
     use std::io::Write;
     let mut stream = UnixStream::connect(location::socket(config)?)
@@ -510,6 +536,13 @@ mod stream_tests {
 
     #[tokio::test]
     async fn test_shell_runs_through_socket_and_fake_engine_to_real_helper() -> Result<()> {
+        shell_vertical(false).await
+    }
+    #[tokio::test]
+    async fn public_cli_shell_runs_through_supervisor_and_fake_engine() -> Result<()> {
+        shell_vertical(true).await
+    }
+    async fn shell_vertical(use_cli: bool) -> Result<()> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let temp = tempfile::tempdir()?;
@@ -693,10 +726,11 @@ mod stream_tests {
             Ok::<_, anyhow::Error>(())
         });
         let mut sentinel = std::process::Command::new("sleep").arg("30").spawn()?;
-        let (server_socket, mut viewer) = UnixStream::pair()?;
+        let socket = Socket::bind(&config)?;
         let (admin, _receiver): (Commands, _) = mpsc::channel(1);
         let server_store = store.clone();
         let control = tokio::spawn(async move {
+            let server_socket = socket.accept().await?;
             Socket::serve(
                 server_socket,
                 &server_store,
@@ -706,58 +740,131 @@ mod stream_tests {
             )
             .await
         });
-        let data = STANDARD.encode(b"printf ROUNDTRIP_%s OK\n");
-        let frame = format!("{}\n", serde_json::json!({"type":"input","data":data}));
-        let mut first = serde_json::to_vec(&Request::Shell { attempt })?;
-        first.push(b'\n');
-        first.extend_from_slice(&frame.as_bytes()[..frame.len() / 2]);
-        // The first viewer frame is coalesced with the request, then fragmented.
-        viewer.write_all(&first).await?;
-        tokio::task::yield_now().await;
-        viewer
-            .write_all(&frame.as_bytes()[frame.len() / 2..])
-            .await?;
-        let mut viewer = BufReader::new(viewer);
-        tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                let mut line = String::new();
-                ensure!(
-                    viewer.read_line(&mut line).await? > 0,
-                    "viewer EOF before ready"
-                );
-                let event: Value = serde_json::from_str(&line)?;
-                if event["event"] == "error" {
-                    bail!("{}", event);
+        if use_cli {
+            use std::io::{Read as _, Write as _};
+            let master = rustix::pty::openpt(
+                rustix::pty::OpenptFlags::RDWR
+                    | rustix::pty::OpenptFlags::NOCTTY
+                    | rustix::pty::OpenptFlags::CLOEXEC,
+            )?;
+            rustix::pty::grantpt(&master)?;
+            rustix::pty::unlockpt(&master)?;
+            let name = rustix::pty::ptsname(&master, Vec::new())?;
+            let slave = std::fs::File::from(rustix::fs::open(
+                name.as_c_str(),
+                rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )?);
+            rustix::termios::tcsetwinsize(
+                &slave,
+                rustix::termios::Winsize {
+                    ws_row: 12,
+                    ws_col: 40,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                },
+            )?;
+            let original = rustix::termios::tcgetattr(&slave)?;
+            let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/verkstad");
+            let mut cli = tokio::process::Command::new("setsid")
+                .arg("--ctty")
+                .arg(binary)
+                .arg("--config")
+                .arg(&config)
+                .arg("shell")
+                .arg(&attempt.to_string()[..8])
+                .stdin(std::process::Stdio::from(slave.try_clone()?))
+                .stdout(std::process::Stdio::from(slave.try_clone()?))
+                .stderr(std::process::Stdio::from(slave.try_clone()?))
+                .kill_on_drop(true)
+                .spawn()?;
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if rustix::termios::tcgetattr(&slave)?.local_modes != original.local_modes {
+                        break;
+                    }
+                    if let Some(status) = cli.try_wait()? {
+                        bail!("CLI exited before readiness: {status}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                if event["event"] == "started" {
-                    break;
-                }
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
-        let mut text = Vec::new();
-        tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                let mut line = String::new();
-                ensure!(viewer.read_line(&mut line).await? > 0, "viewer EOF");
-                let event: Value = serde_json::from_str(&line)?;
-                if event["event"] == "error" {
-                    bail!("{}", event);
-                }
-                if event["event"] == "output" {
-                    text.extend(STANDARD.decode(event["data"].as_str().context("data")?)?);
-                    if String::from_utf8_lossy(&text).contains("ROUNDTRIP_OK") {
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            let mut master = std::fs::File::from(master);
+            master.write_all(b"printf ROUNDTRIP_%s OK\nexit\n")?;
+            let status = tokio::time::timeout(Duration::from_secs(10), cli.wait()).await??;
+            ensure!(status.success(), "shell CLI failed: {status}");
+            let restored = rustix::termios::tcgetattr(&slave)?;
+            ensure!(
+                restored.local_modes == original.local_modes,
+                "terminal not restored"
+            );
+            let mut text = [0u8; 4096];
+            let n = master.read(&mut text)?;
+            ensure!(
+                String::from_utf8_lossy(&text[..n]).contains("ROUNDTRIP_OK"),
+                "CLI output missing"
+            );
+        } else {
+            let mut viewer = UnixStream::connect(location::socket(&config)?).await?;
+            let data = STANDARD.encode(b"printf ROUNDTRIP_%s OK\n");
+            let frame = format!("{}\n", serde_json::json!({"type":"input","data":data}));
+            let mut first = serde_json::to_vec(&Request::Shell {
+                attempt,
+                rows: 12,
+                columns: 40,
+            })?;
+            first.push(b'\n');
+            first.extend_from_slice(&frame.as_bytes()[..frame.len() / 2]);
+            // The first viewer frame is coalesced with the request, then fragmented.
+            viewer.write_all(&first).await?;
+            tokio::task::yield_now().await;
+            viewer
+                .write_all(&frame.as_bytes()[frame.len() / 2..])
+                .await?;
+            let mut viewer = BufReader::new(viewer);
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let mut line = String::new();
+                    ensure!(
+                        viewer.read_line(&mut line).await? > 0,
+                        "viewer EOF before ready"
+                    );
+                    let event: Value = serde_json::from_str(&line)?;
+                    if event["event"] == "error" {
+                        bail!("{}", event);
+                    }
+                    if event["event"] == "started" {
                         break;
                     }
                 }
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            let mut text = Vec::new();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let mut line = String::new();
+                    ensure!(viewer.read_line(&mut line).await? > 0, "viewer EOF");
+                    let event: Value = serde_json::from_str(&line)?;
+                    if event["event"] == "error" {
+                        bail!("{}", event);
+                    }
+                    if event["event"] == "output" {
+                        text.extend(STANDARD.decode(event["data"].as_str().context("data")?)?);
+                        if String::from_utf8_lossy(&text).contains("ROUNDTRIP_OK") {
+                            break;
+                        }
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            drop(viewer);
+        }
         let armed: bool = store.call(move |db| Ok(db.query_row("SELECT arm_intent=1 AND exec_id='fake-exec' AND phase='started_unarmed' FROM shell_sessions WHERE attempt_id=?", [attempt.to_string()], |r| r.get(0))?)).await?;
         ensure!(armed, "session was not journaled before ARM");
-        drop(viewer);
         control.await??;
         ensure!(
             tokio::time::timeout(Duration::from_secs(15), completed).await?? == Some(42),
@@ -781,6 +888,193 @@ mod stream_tests {
     }
 
     #[tokio::test]
+    async fn public_shell_client_uses_pty_and_restores_terminal() -> Result<()> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use serde_json::json;
+        use std::io::Write as _;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let temp = tempfile::tempdir()?;
+        let config = temp.path().join("config.yaml");
+        crate::config::write_defaults(&config, crate::config::SourceType::Csv, None, None)?;
+        let cfg = crate::config::LoadedConfig::load(&config)?;
+        let store =
+            Store::open(&cfg.main.storage.database, &cfg.main.storage.workspace_root).await?;
+        store.record_config("test", "{}").await?;
+        let issue = Uuid::new_v4();
+        let attempt = Uuid::new_v4();
+        store.transaction(move |db| {
+            db.execute("INSERT INTO issues(id,identifier,url,workflow_id,owner_agent_id,config_revision,state,remote_snapshot_json,workspace_path,created_at_ms,updated_at_ms) VALUES(?,'i','u','wf','agent','test','running','{}','/unused',0,0)",[issue.to_string()])?;
+            db.execute("INSERT INTO attempts(id,issue_id,agent_id,profile_id,config_revision,state,container_name,created_at_ms) VALUES(?,?,'a','p','test','running','container',0)",rusqlite::params![attempt.to_string(),issue.to_string()])?; Ok(())
+        }).await?;
+        let socket = Socket::bind(&config)?;
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let mock = tokio::spawn(async move {
+            let mut stream = socket.accept().await?;
+            let request: Request = serde_json::from_slice(&read_line(&mut stream).await?)?;
+            ensure!(
+                matches!(request,Request::Shell { attempt:id,rows:12,columns:40 } if id==attempt),
+                "incorrect shell request"
+            );
+            stream.write_all(b"{\"event\":\"started\"}\n").await?;
+            let _ = ready_tx.send(());
+            let mut reader = BufReader::new(stream);
+            let mut saw_key = false;
+            let mut saw_resize = false;
+            while !(saw_key && saw_resize) {
+                let mut line = String::new();
+                ensure!(
+                    reader.read_line(&mut line).await? > 0,
+                    "client disconnected"
+                );
+                let event: Value = serde_json::from_str(&line)?;
+                if event["type"] == "input" {
+                    saw_key = STANDARD
+                        .decode(event["data"].as_str().context("data")?)?
+                        .contains(&3);
+                }
+                if event["type"] == "resize" {
+                    saw_resize = event["rows"] == 24 && event["columns"] == 80;
+                }
+            }
+            reader
+                .get_mut()
+                .write_all(
+                    format!(
+                        "{}\n{}\n",
+                        json!({"event":"output","data":STANDARD.encode(b"CLIENT_OK")}),
+                        json!({"event":"completed","drained":true})
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let master = rustix::pty::openpt(
+            rustix::pty::OpenptFlags::RDWR
+                | rustix::pty::OpenptFlags::NOCTTY
+                | rustix::pty::OpenptFlags::CLOEXEC,
+        )?;
+        rustix::pty::grantpt(&master)?;
+        rustix::pty::unlockpt(&master)?;
+        let name = rustix::pty::ptsname(&master, Vec::new())?;
+        let slave = std::fs::File::from(rustix::fs::open(
+            name.as_c_str(),
+            rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?);
+        rustix::termios::tcsetwinsize(
+            &slave,
+            rustix::termios::Winsize {
+                ws_row: 12,
+                ws_col: 40,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )?;
+        let original = rustix::termios::tcgetattr(&slave)?;
+        let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/verkstad");
+        let mut cli = tokio::process::Command::new("setsid")
+            .arg("--ctty")
+            .arg(&binary)
+            .arg("--config")
+            .arg(&config)
+            .arg("shell")
+            .arg(&attempt.to_string()[..8])
+            .stdin(std::process::Stdio::from(slave.try_clone()?))
+            .stdout(std::process::Stdio::from(slave.try_clone()?))
+            .stderr(std::process::Stdio::from(slave.try_clone()?))
+            .kill_on_drop(true)
+            .spawn()?;
+        tokio::time::timeout(Duration::from_secs(8), ready_rx).await??;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if rustix::termios::tcgetattr(&slave)?.local_modes != original.local_modes {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let mut master = std::fs::File::from(master);
+        master.write_all(&[3])?;
+        rustix::termios::tcsetwinsize(
+            &slave,
+            rustix::termios::Winsize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )?;
+        let pid = rustix::process::Pid::from_raw(i32::try_from(cli.id().context("CLI PID")?)?)
+            .context("invalid CLI PID")?;
+        rustix::process::kill_process(pid, rustix::process::Signal::WINCH)?;
+        tokio::time::timeout(Duration::from_secs(8), mock).await???;
+        let status = tokio::time::timeout(Duration::from_secs(8), cli.wait()).await??;
+        ensure!(status.success(), "CLI failed: {status}");
+        let restored = rustix::termios::tcgetattr(&slave)?;
+        assert_eq!(restored.local_modes, original.local_modes);
+        assert_eq!(restored.input_modes, original.input_modes);
+        use std::io::Read as _;
+        let mut output = [0u8; 4096];
+        let n = master.read(&mut output)?;
+        ensure!(
+            String::from_utf8_lossy(&output[..n]).contains("CLIENT_OK"),
+            "shell output missing"
+        );
+        let socket = Socket::bind(&config)?;
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let mock = tokio::spawn(async move {
+            let mut stream = socket.accept().await?;
+            let _ = read_line(&mut stream).await?;
+            stream.write_all(b"{\"event\":\"started\"}\n").await?;
+            let _ = ready_tx.send(());
+            let mut byte = [0u8; 64];
+            while stream.read(&mut byte).await? > 0 {}
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut cli = tokio::process::Command::new("setsid")
+            .arg("--ctty")
+            .arg(&binary)
+            .arg("--config")
+            .arg(&config)
+            .arg("shell")
+            .arg(&attempt.to_string()[..8])
+            .stdin(std::process::Stdio::from(slave.try_clone()?))
+            .stdout(std::process::Stdio::from(slave.try_clone()?))
+            .stderr(std::process::Stdio::from(slave.try_clone()?))
+            .kill_on_drop(true)
+            .spawn()?;
+        tokio::time::timeout(Duration::from_secs(8), ready_rx).await??;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if rustix::termios::tcgetattr(&slave)?.local_modes != original.local_modes {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let pid = rustix::process::Pid::from_raw(i32::try_from(cli.id().context("CLI PID")?)?)
+            .context("invalid CLI PID")?;
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
+        ensure!(
+            !tokio::time::timeout(Duration::from_secs(8), cli.wait())
+                .await??
+                .success(),
+            "signal exit should report uncertainty"
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock).await???;
+        let restored = rustix::termios::tcgetattr(&slave)?;
+        assert_eq!(restored.local_modes, original.local_modes);
+        assert_eq!(restored.input_modes, original.input_modes);
+        store.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn shell_request_refuses_unknown_turn_before_engine_access() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::open(&dir.path().join("db"), &dir.path().join("workspace")).await?;
@@ -798,6 +1092,8 @@ mod stream_tests {
         });
         let request = serde_json::to_vec(&Request::Shell {
             attempt: Uuid::new_v4(),
+            rows: 24,
+            columns: 80,
         })?;
         client.write_all(&request).await?;
         client.write_all(b"\n").await?;

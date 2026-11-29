@@ -135,3 +135,19 @@ fn explicit_paths_and_process_values_take_precedence() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn shell_rejects_noninteractive_input() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let stderr = stderr_on_failure(verkstad(temp.path()).args([
+        "--config",
+        "missing.yaml",
+        "shell",
+        "12345678",
+    ]))?;
+    assert!(
+        stderr.contains("requires an interactive input and output terminal"),
+        "{stderr}"
+    );
+    Ok(())
+}

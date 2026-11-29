@@ -12,7 +12,7 @@ rustup toolchain install
 cargo install --path . --locked
 ```
 
-The provider build compiles the in-image shell helper from this checkout. To check the image with a running local Docker Engine, run `cargo test --locked --test shell_helper shipped_provider_image_runs_helper_as_job_user -- --ignored`. The interactive shell command is still under development.
+The provider build compiles the in-image shell helper from this checkout. To check the image with a running local Docker Engine, run `cargo test --locked --test shell_helper shipped_provider_image_runs_helper_as_job_user -- --ignored`.
 
 Verkstad uses `$XDG_CONFIG_HOME/verkstad/verkstad.local.yaml` when `XDG_CONFIG_HOME` is an absolute path, and `~/.config/verkstad/verkstad.local.yaml` otherwise. Use `--config PATH` to select another installation. Run `init`, `run`, and operator commands from any working directory.
 
@@ -199,6 +199,7 @@ Each profile has a separate login at `<database-path>.profiles/<profile-id>/auth
 | `verkstad turns ISSUE --state succeeded --limit 1` | Find a previous turn. Use `--before TURN` to page backwards. |
 | `verkstad logs TURN` | A turn's final message, retained stdout and stderr, and metadata. Obtain its ID from status or turns. |
 | `verkstad logs TURN --tail 20 --follow` | Follow a running turn's provider streams; Ctrl-C stops viewing without stopping the turn. |
+| `verkstad shell TURN` | Open a fresh shell in the running turn; exit it to return to your terminal. |
 | `verkstad cp --issue ISSUE remote:/workspace/artifacts/report.md ./report.md` | Copy a retained regular file to a new local path. Reverse the operands to import into an idle workspace. |
 | `verkstad cp-receipt OPERATION` | Check the durable status of an import after a lost response. |
 | `verkstad cp-recover OPERATION` | Retry reconciliation of an interrupted import after checking its receipt. |
@@ -208,9 +209,11 @@ Each profile has a separate login at `<database-path>.profiles/<profile-id>/auth
 | `verkstad config reload` | Validate and install edits. Existing runs keep their pinned workflow and agent definitions, and use active installation settings. |
 | `verkstad cleanup ISSUE_UUID --confirm` | Remove a finished issue's native state, job directories and caches. |
 
-Add `--json` for machine-readable output.
+Add `--json` for machine-readable output. Interactive shells require a terminal and do not support `--json`.
 
 An issue can be specified by its UUID, exact source identifier (such as `owner/repo#22`), or source URL. Quote identifiers containing `#` in the shell. Turn commands accept a full UUID or an unambiguous prefix of at least eight characters; ambiguous references list the matching IDs.
+
+A shell runs as the job user in `/workspace`. It needs a running supervisor and a turn started with the current provider image and receipt mount. When the client reports that the cleanup receipt is pending, cleanup has not yet been independently confirmed.
 
 Live following requires the supervisor and launch-time redaction history. It supports environment credentials and API-key-only Codex credential files. Refreshable credentials and older turns without launch-time history are rejected for live viewing; use retained logs after the turn ends. Add `--json` with `--follow` for one event per line.
 
