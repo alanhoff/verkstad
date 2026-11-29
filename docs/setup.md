@@ -208,7 +208,7 @@ Add `--json` for machine-readable output.
 
 An issue can be specified by its UUID, exact source identifier (such as `owner/repo#22`), or source URL. Quote identifiers containing `#` in the shell. Turn commands accept a full UUID or an unambiguous prefix of at least eight characters; ambiguous references list the matching IDs.
 
-Live following requires the supervisor and currently supports environment-based provider credentials. File-backed and refreshable credentials are rejected for live viewing; use retained logs after the turn ends. Add `--json` with `--follow` for one event per line.
+Live following requires the supervisor and launch-time redaction history. It supports environment credentials and API-key-only Codex credential files. Refreshable credentials and older turns without launch-time history are rejected for live viewing; use retained logs after the turn ends. Add `--json` with `--follow` for one event per line.
 
 Issue copies currently export regular files under `/workspace/artifacts` and `/workspace/repos` to a new destination. Linked files and paths through links or mount points are rejected. Imports, live-turn copy, recursive copy and overwriting are not yet available.
 

@@ -52,6 +52,7 @@ pub async fn recover_cleanup(coord: &Coordinator, cfg: &LoadedConfig) -> Result<
             ws.forget_chatgpt_link(&context)?;
         }
         ws.forget_credential(provider, identity.attempt)?;
+        ws.forget_live_secrets(identity.attempt)?;
         coord.store.transaction(move|tx|{
             tx.execute("UPDATE job_cleanup SET cleaned_at_ms=COALESCE(cleaned_at_ms,?) WHERE attempt_id=?",
                 params![chrono::Utc::now().timestamp_millis(),id])?;

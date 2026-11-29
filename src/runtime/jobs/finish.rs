@@ -196,7 +196,32 @@ pub async fn finish(
     };
     let scrub_credentials =
         ws.credential_redactor_with_refresh(provider, job, refreshed.as_ref())?;
-    let scrub = |text: &str| scrub_credentials(&redacted(env, cfg, text));
+    // The supervisor's environment can change after this attempt started.
+    // Preserve the launch-time redaction set through final evidence collection.
+    let launch_history = match ws.live_secrets(job) {
+        Ok(values) => values,
+        Err(error)
+            if error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            }) =>
+        {
+            Vec::new()
+        }
+        Err(error) => return Err(error),
+    };
+    let mut launch_secrets: Vec<String> = launch_history
+        .into_iter()
+        .map(String::from_utf8)
+        .collect::<std::result::Result<_, _>>()?;
+    launch_secrets.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+    let scrub = |text: &str| {
+        launch_secrets.iter().fold(
+            scrub_credentials(&redacted(env, cfg, text)),
+            |output, secret| output.replace(secret, "[redacted]"),
+        )
+    };
     let stdout = scrub(&String::from_utf8_lossy(&logs.stdout));
     let stderr = scrub(&String::from_utf8_lossy(&logs.stderr));
     retain(&coord.store, &ws, a, "stdout.jsonl", stdout.as_bytes())?;

@@ -1,6 +1,6 @@
 //! Same-user, bounded live provider log delivery.
 use crate::{
-    config::{self, Environment, ProfileAuth},
+    config::{self, Environment, ProfileAuth, Provider},
     runtime::{
         engine::{Engine, Identity},
         stream_redaction::StreamRedactor,
@@ -26,16 +26,18 @@ pub(crate) async fn serve(
 ) -> Result<()> {
     ensure!(tail <= 10000, "tail must not exceed 10000 lines");
     let attempt_id = attempt.to_string();
-    let (installation, issue, name, docker, revision, profile, token): (String,String,String,String,String,String,String) = store.call(move |db| {
-        Ok(db.query_row("SELECT (SELECT id FROM installation WHERE singleton=1), a.issue_id,a.container_name,a.docker_id,a.config_revision,a.profile_id,g.token FROM attempts a JOIN gateway_tokens g ON g.attempt_id=a.id WHERE a.id=? AND a.state='running'", [attempt_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?)
+    let (installation, issue, name, docker, revision, manifest, token): (String,String,String,String,String,String,String) = store.call(move |db| {
+        Ok(db.query_row("SELECT (SELECT id FROM installation WHERE singleton=1), a.issue_id,a.container_name,a.docker_id,a.config_revision,j.launch_json,g.token FROM attempts a JOIN gateway_tokens g ON g.attempt_id=a.id JOIN job_runs j ON j.attempt_id=a.id WHERE a.id=? AND a.state='running'", [attempt_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?)
     }).await.context("turn is not running or lacks its recorded identity; use retained logs")?;
     let cfg = config::snapshots::revision(store, &revision).await?;
-    let profile = cfg
-        .main
-        .profiles
-        .get(&profile)
-        .context("turn profile missing")?;
-    fixed_credentials(&profile.auth)?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest)?;
+    let auth: ProfileAuth = serde_json::from_value(
+        manifest
+            .get("profile_auth")
+            .cloned()
+            .context("launch authentication unavailable; use retained logs")?,
+    )?;
+    let provider: Provider = serde_json::from_value(manifest["session"]["provider"].clone())?;
     let identity = Identity {
         installation: installation.parse()?,
         issue: issue.parse()?,
@@ -47,8 +49,30 @@ pub(crate) async fn serve(
     );
     let engine = Engine::connect(&cfg.main.runtime.docker_host).await?;
     engine.live_target(&identity, &docker).await?;
-    let mut secrets = env.stream_secrets(&cfg);
-    secrets.push(token.into_bytes());
+    let workspace = crate::runtime::workspace::Workspace::open(
+        &cfg.main.storage.workspace_root,
+        identity.issue,
+    )?;
+    let secrets = workspace.live_secrets(attempt)?;
+    ensure!(
+        secrets.iter().any(|s| s == token.as_bytes()),
+        "launch-time token history differs; use retained logs"
+    );
+    match auth {
+        ProfileAuth::Env { .. } => (),
+        ProfileAuth::StateDirectory { .. } => {
+            let file = workspace.fixed_file_secret(attempt, provider)?.context(
+                "live logs unavailable for refreshable file credentials; use retained logs",
+            )?;
+            ensure!(
+                secrets.iter().any(|s| s == file.as_bytes()),
+                "launch-time file credential history differs; use retained logs"
+            );
+        }
+        ProfileAuth::Chatgpt {} => {
+            bail!("live logs unavailable for refreshable credentials; use retained logs")
+        }
+    }
     ensure!(
         secrets.iter().all(|value| !value.contains(&b'\n')),
         "live logs unavailable for multiline credentials; use retained logs"
@@ -86,14 +110,6 @@ pub(crate) async fn serve(
         }
     }
     bail!("turn outcome is not yet retained; use logs after it finishes")
-}
-
-fn fixed_credentials(auth: &ProfileAuth) -> Result<()> {
-    ensure!(
-        matches!(auth, ProfileAuth::Env { .. }),
-        "live logs unavailable for file or refreshable credentials; use retained logs after the turn ends"
-    );
-    Ok(())
 }
 
 async fn pump<S>(
@@ -196,17 +212,6 @@ impl Lines {
 mod tests {
     use super::*;
     use tokio::io::AsyncBufReadExt;
-
-    #[test]
-    fn refreshable_credentials_fail_closed() {
-        assert!(fixed_credentials(&ProfileAuth::Chatgpt {}).is_err());
-        assert!(
-            fixed_credentials(&ProfileAuth::Env {
-                env: Default::default()
-            })
-            .is_ok()
-        );
-    }
 
     #[tokio::test]
     async fn fake_frames_stream_once_with_split_secret_and_outcome() -> Result<()> {

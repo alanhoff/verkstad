@@ -265,3 +265,43 @@ fn private_inputs_remain_immutable_across_job_recovery() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn live_redaction_history_is_private_immutable_and_fixed_file_only() -> Result<()> {
+    let (_root, _cfg, ws) = workspace()?;
+    let attempt = Uuid::new_v4();
+    assert!(ws.live_secrets(attempt).is_err());
+    let secrets = vec!["launch-key".to_owned(), "turn-token".to_owned()];
+    ws.stage_live_secrets(attempt, &secrets)?;
+    assert_eq!(
+        ws.live_secrets(attempt)?,
+        vec![b"launch-key".to_vec(), b"turn-token".to_vec()]
+    );
+    assert!(
+        ws.stage_live_secrets(attempt, &["different".to_owned()])
+            .is_err()
+    );
+    assert!(
+        !ws.root
+            .join("jobs")
+            .join(attempt.to_string())
+            .join("live-secrets.json")
+            .exists()
+    );
+    let auth = job(attempt).join("credential/auth.json");
+    files::write(&ws.private, &auth, br#"{"OPENAI_API_KEY":"file-key"}"#)?;
+    assert_eq!(
+        ws.fixed_file_secret(attempt, Provider::Codex)?.as_deref(),
+        Some("file-key")
+    );
+    files::write(
+        &ws.private,
+        &auth,
+        br#"{"tokens":{"access_token":"rotating"}}"#,
+    )?;
+    assert!(ws.fixed_file_secret(attempt, Provider::Codex)?.is_none());
+    assert!(ws.fixed_file_secret(attempt, Provider::Claude)?.is_none());
+    ws.forget_live_secrets(attempt)?;
+    assert!(ws.live_secrets(attempt).is_err());
+    Ok(())
+}

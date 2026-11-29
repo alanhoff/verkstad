@@ -125,6 +125,56 @@ fn job(attempt: Uuid) -> PathBuf {
 }
 
 impl Workspace {
+    pub(crate) fn stage_live_secrets(&self, attempt: Uuid, secrets: &[String]) -> Result<()> {
+        files::immutable(
+            &self.private,
+            &job(attempt).join("live-secrets.json"),
+            &serde_json::to_vec(secrets)?,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn live_secrets(&self, attempt: Uuid) -> Result<Vec<Vec<u8>>> {
+        let data = files::read(&self.private, &job(attempt).join("live-secrets.json"))
+            .context("launch-time redaction history is unavailable; use retained logs")?;
+        let secrets: Vec<String> = serde_json::from_slice(&data)?;
+        Ok(secrets
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .map(String::into_bytes)
+            .collect())
+    }
+
+    pub(crate) fn forget_live_secrets(&self, attempt: Uuid) -> Result<()> {
+        let path = job(attempt).join("live-secrets.json");
+        match std::fs::remove_file(self.private.join(path)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Only an API-key-only Codex credential is known not to refresh in process.
+    pub(crate) fn fixed_file_secret(
+        &self,
+        attempt: Uuid,
+        provider: Provider,
+    ) -> Result<Option<String>> {
+        if provider != Provider::Codex {
+            return Ok(None);
+        }
+        let path = job(attempt)
+            .join("credential")
+            .join(native::credential_file(provider));
+        let auth: serde_json::Value = serde_json::from_slice(&files::read(&self.private, &path)?)?;
+        if auth.get("tokens").is_some() {
+            return Ok(None);
+        }
+        Ok(auth["OPENAI_API_KEY"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned))
+    }
     pub fn seed(cfg: &LoadedConfig, issue: Uuid) -> Result<Self> {
         let workspace = Self::directories(&cfg.main.storage.workspace_root, issue, true)?;
         if workspace.private.join("seeded").try_exists()? {

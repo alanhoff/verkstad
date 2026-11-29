@@ -536,6 +536,47 @@ async fn launch_bound(
         "GIT_CONFIG_GLOBAL".into(),
         format!("/workspace/jobs/{}/gitconfig", a.id),
     );
+    // Capture the credentials actually supplied at launch before any output is exposed.
+    // Refreshable credentials remain ineligible for full-text live following.
+    let fixed_file = match &profile.auth {
+        ProfileAuth::Env { .. } => Some(None),
+        ProfileAuth::StateDirectory { .. } => ws
+            .fixed_file_secret(a.id.parse()?, profile.provider)?
+            .map(Some),
+        ProfileAuth::Chatgpt {} => None,
+    };
+    if let Some(file_secret) = fixed_file {
+        let mut secrets: Vec<String> = env
+            .stream_secrets(cfg)
+            .into_iter()
+            .map(String::from_utf8)
+            .collect::<std::result::Result<_, _>>()?;
+        let names = profile.environment.keys().chain(
+            match &profile.auth {
+                ProfileAuth::Env { env } => Some(env.keys()),
+                _ => None,
+            }
+            .into_iter()
+            .flatten(),
+        );
+        secrets.extend(names.filter_map(|key| environment.get(key).cloned()));
+        secrets.push(environment[GATEWAY_TOKEN_ENV].clone());
+        secrets.extend(file_secret);
+        secrets.retain(|value| !value.is_empty());
+        secrets.sort();
+        secrets.dedup();
+        let job_id = a.id.parse()?;
+        // A legacy container may have started before launch-time history existed.
+        // Never manufacture history from a later supervisor environment for it.
+        let has_history = ws.live_secrets(job_id).is_ok();
+        let existing = coord
+            .engine
+            .inspect(&coord.identity(a)?, a.docker_id.as_deref())
+            .await?;
+        if has_history || existing.is_none() {
+            ws.stage_live_secrets(job_id, &secrets)?;
+        }
+    }
     let (memory_bytes, nano_cpus) = resource_limits(&profile)?;
     let job = JobSpec {
         workspace: ws.root,
