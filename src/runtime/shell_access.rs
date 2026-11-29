@@ -40,6 +40,8 @@ pub(crate) async fn serve(stream: &mut UnixStream, store: &Store, attempt: Uuid)
     let expected_user = format!("{}:{}", metadata.uid(), metadata.gid());
     let engine = Engine::connect(&cfg.main.runtime.docker_host).await?;
     let generation = inspect(&engine, &identity, &docker, &expected_user).await?;
+    let session = Uuid::new_v4();
+    record_intent(store, session, attempt, &docker, &generation).await?;
     let config = CreateExecOptions::<String> {
         attach_stdin: Some(true),
         attach_stdout: Some(true),
@@ -57,6 +59,7 @@ pub(crate) async fn serve(stream: &mut UnixStream, store: &Store, attempt: Uuid)
         .await
         .context("create shell helper exec")?;
     ensure!(!exec.id.is_empty(), "Docker omitted shell exec id");
+    record_created(store, session, &exec.id).await?;
     ensure!(
         inspect(&engine, &identity, &docker, &expected_user).await? == generation,
         "container generation changed during shell setup"
@@ -65,6 +68,7 @@ pub(crate) async fn serve(stream: &mut UnixStream, store: &Store, attempt: Uuid)
     let expected = docker.clone();
     let active: bool = store.call(move |db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE id=? AND state='running' AND docker_id=?)", [id, expected], |r| r.get(0))?)).await?;
     ensure!(active, "turn ended during shell setup");
+    record_start_intent(store, session).await?;
     let started = engine
         .client()
         .start_exec(
@@ -84,10 +88,51 @@ pub(crate) async fn serve(stream: &mut UnixStream, store: &Store, attempt: Uuid)
     else {
         bail!("Docker detached shell helper")
     };
-    // No ARM can be sent until a session journal and restart receipt exist.
+    // No ARM can be sent until authenticated restart receipts and relay exist.
     probe(&mut output, &mut input).await?;
-    stream.write_all(b"{\"event\":\"unavailable\",\"message\":\"shell session recovery is not implemented\"}\n").await?;
+    let report = serde_json::json!({"event":"unavailable", "session":session, "cleanup":"unconfirmed", "message":"shell session recovery is not implemented"});
+    stream.write_all(format!("{report}\n").as_bytes()).await?;
     Ok(())
+}
+
+async fn record_intent(
+    store: &Store,
+    session: Uuid,
+    attempt: Uuid,
+    docker: &str,
+    generation: &str,
+) -> Result<()> {
+    let docker = docker.to_owned();
+    let generation = generation.to_owned();
+    store.transaction(move |db| {
+        let changed = db.execute("INSERT INTO shell_sessions(id,attempt_id,container_id,start_generation,phase,created_at_ms) SELECT ?,id,docker_id,?,'intent',? FROM attempts WHERE id=? AND state='running' AND docker_id=?", rusqlite::params![session.to_string(),generation,chrono::Utc::now().timestamp_millis(),attempt.to_string(),docker])?;
+        ensure!(changed == 1, "turn ended before shell intent was recorded"); Ok(())
+    }).await
+}
+async fn record_created(store: &Store, session: Uuid, exec: &str) -> Result<()> {
+    let exec = exec.to_owned();
+    store
+        .transaction(move |db| {
+            let changed = db.execute(
+                "UPDATE shell_sessions SET phase='created',exec_id=? WHERE id=? AND phase='intent'",
+                rusqlite::params![exec, session.to_string()],
+            )?;
+            ensure!(changed == 1, "shell intent changed");
+            Ok(())
+        })
+        .await
+}
+async fn record_start_intent(store: &Store, session: Uuid) -> Result<()> {
+    store
+        .transaction(move |db| {
+            let changed = db.execute(
+                "UPDATE shell_sessions SET phase='started_unarmed' WHERE id=? AND phase='created'",
+                [session.to_string()],
+            )?;
+            ensure!(changed == 1, "shell exec identity not recorded");
+            Ok(())
+        })
+        .await
 }
 
 /// Checks an unarmed helper handshake and closes input without granting a lease.
@@ -177,6 +222,48 @@ fn validate_inspection(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn journal_persists_identity_before_exec_and_leaves_uncertain_start_unconfirmed()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dbpath = temp.path().join("db");
+        let root = temp.path().join("workspace");
+        let store = Store::open(&dbpath, &root).await?;
+        store.record_config("test", "{}").await?;
+        let issue = Uuid::new_v4();
+        let attempt = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        store.transaction(move |db| {
+            db.execute("INSERT INTO issues(id,identifier,url,workflow_id,owner_agent_id,config_revision,state,remote_snapshot_json,workspace_path,created_at_ms,updated_at_ms) VALUES(?,'i','u','wf','agent','test','running','{}','/unused',0,0)", [issue.to_string()])?;
+            db.execute("INSERT INTO attempts(id,issue_id,agent_id,profile_id,config_revision,state,container_name,docker_id,created_at_ms) VALUES(?,?,'agent','profile','test','running','container','docker-full-id',0)", rusqlite::params![attempt.to_string(),issue.to_string()])?;
+            Ok(())
+        }).await?;
+        assert!(
+            record_intent(&store, session, attempt, "wrong", "generation")
+                .await
+                .is_err()
+        );
+        record_intent(&store, session, attempt, "docker-full-id", "generation").await?;
+        assert!(record_start_intent(&store, session).await.is_err());
+        record_created(&store, session, "exec-id").await?;
+        assert!(record_created(&store, session, "other").await.is_err());
+        record_start_intent(&store, session).await?;
+        store.close().await?;
+        let reopened = Store::open(&dbpath, &root).await?;
+        let record: (String,String,String,String) = reopened.call(move |db| Ok(db.query_row("SELECT container_id,start_generation,exec_id,phase FROM shell_sessions WHERE id=?", [session.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?)).await?;
+        assert_eq!(
+            record,
+            (
+                "docker-full-id".into(),
+                "generation".into(),
+                "exec-id".into(),
+                "started_unarmed".into()
+            )
+        );
+        reopened.close().await?;
+        Ok(())
+    }
 
     #[test]
     fn inspection_requires_generation_exact_user_and_unshadowed_helper() -> Result<()> {

@@ -18,6 +18,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/0004_codex_chatgpt.sql"),
     include_str!("../../migrations/0005_workspace_reservations.sql"),
     include_str!("../../migrations/0006_workspace_imports.sql"),
+    include_str!("../../migrations/0007_shell_sessions.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
