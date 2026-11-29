@@ -31,6 +31,9 @@ enum Request {
         attempt: Uuid,
         tail: usize,
     },
+    Shell {
+        attempt: Uuid,
+    },
     Import {
         issue: Uuid,
         operation: Uuid,
@@ -146,6 +149,16 @@ impl Socket {
                         }
                         return Ok(());
                     }
+                    Ok(Request::Shell { attempt }) => {
+                        let _permit = live_slots.try_acquire().context("too many live sessions")?;
+                        if let Err(error) =
+                            crate::runtime::shell_access::serve(&mut stream, store, attempt).await
+                        {
+                            let event = serde_json::json!({"event":"error", "message":env.redact(&format!("{error:#}"))});
+                            let _ = stream.write_all(format!("{event}\n").as_bytes()).await;
+                        }
+                        return Ok(());
+                    }
                     Ok(Request::Import {
                         issue,
                         operation,
@@ -211,6 +224,7 @@ impl Socket {
                             Request::RecoverImport { operation } => Admin::RecoverImport(operation),
                             Request::Control { .. } => unreachable!(),
                             Request::Follow { .. } => unreachable!(),
+                            Request::Shell { .. } => unreachable!(),
                             Request::Import { .. } => unreachable!(),
                             Request::ImportReceipt { .. } => unreachable!(),
                         };
@@ -484,6 +498,36 @@ pub async fn cleanup(config: &Path, issue: Uuid) -> Result<Value> {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shell_request_refuses_unknown_turn_before_engine_access() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("db"), &dir.path().join("workspace")).await?;
+        let (server, mut client) = UnixStream::pair()?;
+        let (admin, _receiver): (Commands, _) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            Socket::serve(
+                server,
+                &store,
+                &admin,
+                &crate::config::Environment::process(),
+                &Arc::new(Semaphore::new(1)),
+            )
+            .await
+        });
+        let request = serde_json::to_vec(&Request::Shell {
+            attempt: Uuid::new_v4(),
+        })?;
+        client.write_all(&request).await?;
+        client.write_all(b"\n").await?;
+        let mut reply = String::new();
+        BufReader::new(client).read_line(&mut reply).await?;
+        let event: Value = serde_json::from_str(&reply)?;
+        assert_eq!(event["event"], "error");
+        assert!(event["message"].as_str().unwrap().contains("not running"));
+        task.await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cli_import_and_receipt_use_supervisor_with_fake_idle_inventory() -> Result<()> {

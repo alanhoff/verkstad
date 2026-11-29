@@ -14,3 +14,6 @@ pub mod maintenance;
 pub mod shell;
 
 pub mod shell_reaper;
+
+#[doc(hidden)]
+pub mod shell_access;

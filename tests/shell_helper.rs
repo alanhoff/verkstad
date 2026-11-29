@@ -360,3 +360,41 @@ fn shipped_provider_image_runs_helper_as_job_user() -> Result<()> {
     let _ = Command::new("docker").args(["rm", "-f", &id]).output();
     result
 }
+
+#[tokio::test]
+async fn supervisor_preflight_reads_real_helper_with_fake_engine_frames() -> Result<()> {
+    use bollard::container::LogOutput;
+    use tokio::io::AsyncReadExt;
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_verkstad-shell-helper"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut line = String::new();
+    BufReader::new(helper.stdout.take().context("helper stdout")?).read_line(&mut line)?;
+    let bytes = line.into_bytes();
+    let frames = vec![
+        Ok(LogOutput::StdOut {
+            message: bytes[..3].to_vec().into(),
+        }),
+        Ok(LogOutput::StdOut {
+            message: bytes[3..].to_vec().into(),
+        }),
+    ];
+    let mut output = futures_util::stream::iter(frames);
+    let (mut engine_input, mut observer) = tokio::io::duplex(16);
+    verkstad::runtime::shell_access::probe(&mut output, &mut engine_input).await?;
+    let mut input = Vec::new();
+    observer.read_to_end(&mut input).await?;
+    ensure!(input.is_empty(), "preflight must not send ARM");
+    drop(helper.stdin.take());
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if helper.try_wait()?.is_some() {
+            break;
+        }
+        ensure!(Instant::now() < until, "unarmed helper did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
