@@ -200,6 +200,7 @@ Each profile has a separate login at `<database-path>.profiles/<profile-id>/auth
 | `verkstad logs TURN` | A turn's final message, retained stdout and stderr, and metadata. Obtain its ID from status or turns. |
 | `verkstad logs TURN --tail 20 --follow` | Follow a running turn's provider streams; Ctrl-C stops viewing without stopping the turn. |
 | `verkstad shell TURN` | Open a fresh shell in the running turn; exit it to return to your terminal. |
+| `verkstad shell-receipt SESSION` | Check whether a shell session's cleanup is confirmed. |
 | `verkstad cp --issue ISSUE remote:/workspace/artifacts/report.md ./report.md` | Copy a retained regular file to a new local path. Reverse the operands to import into an idle workspace. |
 | `verkstad cp-receipt OPERATION` | Check the durable status of an import after a lost response. |
 | `verkstad cp-recover OPERATION` | Retry reconciliation of an interrupted import after checking its receipt. |
@@ -213,7 +214,7 @@ Add `--json` for machine-readable output. Interactive shells require a terminal 
 
 An issue can be specified by its UUID, exact source identifier (such as `owner/repo#22`), or source URL. Quote identifiers containing `#` in the shell. Turn commands accept a full UUID or an unambiguous prefix of at least eight characters; ambiguous references list the matching IDs.
 
-A shell runs as the job user in `/workspace`. It needs a running supervisor and a turn started with the current provider image and receipt mount. When the client reports that the cleanup receipt is pending, cleanup has not yet been independently confirmed.
+A shell runs as the job user in `/workspace`. It needs a running supervisor and a turn started with the current provider image and receipt mount. The client prints a session ID; use `shell-receipt` with the same configuration to check whether cleanup has been confirmed.
 
 Live following requires the supervisor and launch-time redaction history. It supports environment credentials and API-key-only Codex credential files. Refreshable credentials and older turns without launch-time history are rejected for live viewing; use retained logs after the turn ends. Add `--json` with `--follow` for one event per line.
 

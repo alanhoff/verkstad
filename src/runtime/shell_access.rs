@@ -251,6 +251,13 @@ where
         db.execute("INSERT INTO shell_receipt_keys(session_id,secret) VALUES(?,?)", rusqlite::params![session.to_string(),secret.as_slice()])?;
         Ok(crate::runtime::shell_receipt::Spec { identity:crate::runtime::shell_receipt::Identity { session,attempt:row.0.parse()?,container:row.1,generation:row.2,exec:row.3 }, key:hex::encode(secret), directory:crate::runtime::workspace::SHELL_RECEIPT_TARGET.into() })
     }).await?;
+    let info = serde_json::json!({"event":"session","session":session});
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        stream.write_all(format!("{info}\n").as_bytes()),
+    )
+    .await
+    .context("shell session notice timed out")??;
     let arm =
         serde_json::json!({"type":"arm","rows":ctx.rows,"columns":ctx.columns,"receipt":spec});
     tokio::time::timeout(

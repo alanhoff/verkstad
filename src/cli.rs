@@ -72,6 +72,8 @@ enum Command {
     },
     /// Open a fresh interactive shell in a running turn.
     Shell { attempt: String },
+    /// Check whether a shell session's cleanup has been confirmed.
+    ShellReceipt { session: uuid::Uuid },
     /// Copy files to or from a turn or retained issue workspace.
     Cp {
         #[arg(long, conflicts_with = "turn", required_unless_present = "turn")]
@@ -263,6 +265,17 @@ impl Cli {
                         "Import {}: {}",
                         operation,
                         report["phase"].as_str().unwrap_or("unknown")
+                    ),
+                    report,
+                );
+            }
+            Command::ShellReceipt { session } => {
+                let report = crate::control::shell_receipt(config_path, *session).await?;
+                return self.output(
+                    &format!(
+                        "Shell {} cleanup: {}",
+                        session,
+                        report["cleanup"].as_str().unwrap_or("unconfirmed")
                     ),
                     report,
                 );

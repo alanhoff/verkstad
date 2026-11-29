@@ -54,11 +54,23 @@ pub(super) async fn run(config: &Path, attempt: Uuid) -> Result<()> {
     let mut input_closed = false;
     let mut completed = false;
     let mut exit_code: Option<i64> = None;
+    struct SessionNotice(Option<Uuid>);
+    impl Drop for SessionNotice {
+        fn drop(&mut self) {
+            if let Some(id) = self.0 {
+                eprintln!(
+                    "\r\nShell session {id} cleanup unconfirmed; check with shell-receipt using the same configuration."
+                );
+            }
+        }
+    }
+    let mut session = SessionNotice(None);
     let mut term = signal(SignalKind::terminate())?;
     let mut hup = signal(SignalKind::hangup())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut quit = signal(SignalKind::quit())?;
     let mut resize = signal(SignalKind::window_change())?;
+    let mut suspend = signal(SignalKind::from_raw(20))?; // Linux SIGTSTP
     let tty = OpenOptions::new()
         .read(true)
         .write(true)
@@ -77,6 +89,8 @@ pub(super) async fn run(config: &Path, attempt: Uuid) -> Result<()> {
         }
     }
     let stop = Stop(Arc::new(AtomicBool::new(false)));
+    let paused = Arc::new(AtomicBool::new(false));
+    let mut watcher: Option<super::terminal_watcher::Watcher> = None;
     let mut guard: Option<TerminalGuard> = None;
     loop {
         tokio::select! {
@@ -85,6 +99,25 @@ pub(super) async fn run(config: &Path, attempt: Uuid) -> Result<()> {
             _=interrupt.recv()=>bail!("shell interrupted; cleanup unconfirmed"),
             _=quit.recv()=>bail!("shell interrupted; cleanup unconfirmed"),
             _=resize.recv(), if started => { let (rows,columns)=size()?; send(&mut writer,json!({"type":"resize","rows":rows,"columns":columns})).await?; }
+            _=suspend.recv(), if started => {
+                paused.store(true, Ordering::Release);
+                if let Some(mut raw)=guard.take() { raw.restore()?; }
+                drop(watcher.take());
+                rustix::process::kill_process(rustix::process::getpid(),rustix::process::Signal::STOP)?;
+                while rustix::termios::tcgetpgrp(io::stdin())? != rustix::process::getpgrp() {
+                    tokio::select! {
+                        _=term.recv()=>bail!("shell interrupted; cleanup unconfirmed"),
+                        _=hup.recv()=>bail!("shell interrupted; cleanup unconfirmed"),
+                        _=interrupt.recv()=>bail!("shell interrupted; cleanup unconfirmed"),
+                        _=quit.recv()=>bail!("shell interrupted; cleanup unconfirmed"),
+                        _=tokio::time::sleep(Duration::from_millis(100))=>(),
+                    }
+                }
+                watcher=Some(super::terminal_watcher::Watcher::start(io::stdin())?);
+                guard=Some(TerminalGuard::enter(io::stdin())?);
+                paused.store(false, Ordering::Release);
+                let (rows,columns)=size()?; send(&mut writer,json!({"type":"resize","rows":rows,"columns":columns})).await?;
+            }
             key=keys.recv(), if started && !input_closed => {
                 match key {
                     Some(Ok(bytes)) if !bytes.is_empty() => send(&mut writer,json!({"type":"input","data":STANDARD.encode(bytes)})).await?,
@@ -100,13 +133,17 @@ pub(super) async fn run(config: &Path, attempt: Uuid) -> Result<()> {
                     if byte != b'\n' { continue; }
                     let event:Value=serde_json::from_slice(&pending)?; pending.clear();
                     match event["event"].as_str() {
+                        Some("session") => { session.0=Some(event["session"].as_str().context("invalid shell session")?.parse()?); },
                         Some("started") => {
                             ensure!(!started,"duplicate shell readiness");
+                            watcher=Some(super::terminal_watcher::Watcher::start(io::stdin())?);
                             guard=Some(TerminalGuard::enter(io::stdin())?);
                             let mut tty=tty.take().context("terminal already consumed")?;
                             let tx=sender.take().context("terminal input already started")?;
                             let done=stop.0.clone();
+                            let paused_input=paused.clone();
                             std::thread::spawn(move || { let mut bytes=[0u8;4096]; while !done.load(Ordering::Acquire) {
+                                if paused_input.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(10)); continue; }
                                 match tty.read(&mut bytes) {
                                     Ok(n) => { if tx.blocking_send(Ok(bytes[..n].to_vec())).is_err() || n==0 { break; } },
                                     Err(e) if e.kind()==io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
@@ -129,9 +166,20 @@ pub(super) async fn run(config: &Path, attempt: Uuid) -> Result<()> {
         }
     }
     drop(guard);
-    match exit_code {
-        Some(code) => eprintln!("\r\nShell exited ({code}); cleanup receipt pending."),
-        None => eprintln!("\r\nShell ended; cleanup receipt pending."),
+    drop(watcher);
+    match (exit_code, session.0.take()) {
+        (Some(code), Some(id)) => {
+            eprintln!(
+                "\r\nShell exited ({code}); session {id}; check cleanup with shell-receipt using the same configuration"
+            )
+        }
+        (None, Some(id)) => {
+            eprintln!(
+                "\r\nShell ended; session {id}; check cleanup with shell-receipt using the same configuration"
+            )
+        }
+        (Some(code), None) => eprintln!("\r\nShell exited ({code}); cleanup receipt pending."),
+        (None, None) => eprintln!("\r\nShell ended; cleanup receipt pending."),
     }
     Ok(())
 }

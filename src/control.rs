@@ -1,5 +1,6 @@
 mod location;
 mod shell;
+mod terminal_watcher;
 use crate::scheduler::waits::{Control, ControlOutcome, apply_control};
 use crate::store::Store;
 use anyhow::{Context, Result, bail, ensure};
@@ -11,6 +12,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+pub(crate) use terminal_watcher::run as run_terminal_watcher;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
@@ -47,6 +49,9 @@ enum Request {
     },
     ImportReceipt {
         operation: Uuid,
+    },
+    ShellReceipt {
+        session: Uuid,
     },
     RecoverImport {
         operation: Uuid,
@@ -231,6 +236,22 @@ impl Socket {
                         stream.shutdown().await?;
                         return Ok(());
                     }
+                    Ok(Request::ShellReceipt { session }) => {
+                        let id = session.to_string();
+                        let report=store.call(move |db| {
+                            use rusqlite::OptionalExtension;
+                            let row:Option<(Option<String>,Option<i64>)>=db.query_row("SELECT s.completion_evidence,k.verified_at_ms FROM shell_sessions s LEFT JOIN shell_receipt_keys k ON k.session_id=s.id WHERE s.id=?",[id.clone()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                            let (engine,receipt)=row.context("unknown shell session")?;
+                            Ok(serde_json::json!({"session":id,"cleanup":if engine.is_some() || receipt.is_some() {"confirmed"} else {"unconfirmed"}}))
+                        }).await;
+                        let response = match report {
+                            Ok(value) => Response::Report(value),
+                            Err(error) => Response::Error(env.redact(&format!("{error:#}"))),
+                        };
+                        stream.write_all(&serde_json::to_vec(&response)?).await?;
+                        stream.shutdown().await?;
+                        return Ok(());
+                    }
                     Ok(Request::ImportReceipt { operation }) => {
                         let report = import_receipt(store, operation).await?;
                         stream
@@ -249,6 +270,7 @@ impl Socket {
                             Request::Shell { .. } => unreachable!(),
                             Request::Import { .. } => unreachable!(),
                             Request::ImportReceipt { .. } => unreachable!(),
+                            Request::ShellReceipt { .. } => unreachable!(),
                         };
                         let (tx, rx) = oneshot::channel();
                         admin
@@ -397,6 +419,13 @@ async fn stage_import_at(
     crate::runtime::maintenance::stage(&bytes[..], directory, IMPORT_LIMIT)
 }
 
+pub(crate) async fn shell_receipt(config: &Path, session: Uuid) -> Result<Value> {
+    match exchange(config, Request::ShellReceipt { session }).await? {
+        Response::Report(value) => Ok(value),
+        _ => bail!("unexpected shell receipt response"),
+    }
+}
+
 pub(crate) async fn shell(config: &Path, attempt: Uuid) -> Result<()> {
     shell::run(config, attempt).await
 }
@@ -534,15 +563,44 @@ pub async fn cleanup(config: &Path, issue: Uuid) -> Result<Value> {
 mod stream_tests {
     use super::*;
 
+    fn find_built_binary(executable: &Path, name: &str) -> Result<PathBuf> {
+        executable
+            .ancestors()
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .with_context(|| format!("Cargo did not build {name}"))
+    }
+    fn built_binary(name: &str) -> Result<PathBuf> {
+        find_built_binary(&std::env::current_exe()?, name)
+    }
+    #[test]
+    fn binary_lookup_supports_custom_target_and_profile_paths() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let profile = root.path().join("different-target").join("custom-profile");
+        let test = profile.join("deps/test-binary");
+        fs::create_dir_all(test.parent().unwrap())?;
+        fs::write(profile.join("verkstad"), b"fixture")?;
+        assert_eq!(
+            find_built_binary(&test, "verkstad")?,
+            profile.join("verkstad")
+        );
+        assert!(find_built_binary(&test, "missing").is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_shell_runs_through_socket_and_fake_engine_to_real_helper() -> Result<()> {
-        shell_vertical(false).await
+        shell_vertical(false, false).await
     }
     #[tokio::test]
     async fn public_cli_shell_runs_through_supervisor_and_fake_engine() -> Result<()> {
-        shell_vertical(true).await
+        shell_vertical(true, false).await
     }
-    async fn shell_vertical(use_cli: bool) -> Result<()> {
+    #[tokio::test]
+    async fn shell_turn_end_disconnects_and_reaps_helper() -> Result<()> {
+        shell_vertical(false, true).await
+    }
+    async fn shell_vertical(use_cli: bool, end_turn: bool) -> Result<()> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let temp = tempfile::tempdir()?;
@@ -652,8 +710,7 @@ mod stream_tests {
                     let done = finished.take().context("duplicate exec start")?;
                     tokio::spawn(async move {
                         let result = async {
-                            let helper_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                                .join("target/debug/verkstad-shell-helper");
+                            let helper_path = built_binary("verkstad-shell-helper")?;
                             let mut helper = tokio::process::Command::new(helper_path)
                                 .stdin(std::process::Stdio::piped())
                                 .stdout(std::process::Stdio::piped())
@@ -765,7 +822,7 @@ mod stream_tests {
                 },
             )?;
             let original = rustix::termios::tcgetattr(&slave)?;
-            let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/verkstad");
+            let binary = built_binary("verkstad")?;
             let mut cli = tokio::process::Command::new("setsid")
                 .arg("--ctty")
                 .arg(binary)
@@ -861,6 +918,39 @@ mod stream_tests {
                 Ok::<_, anyhow::Error>(())
             })
             .await??;
+            if end_turn {
+                store
+                    .transaction(move |db| {
+                        db.execute(
+                            "UPDATE attempts SET state='stopping' WHERE id=?",
+                            [attempt.to_string()],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let mut line = String::new();
+                        ensure!(
+                            viewer.read_line(&mut line).await? > 0,
+                            "missing turn-end diagnostic"
+                        );
+                        let event: Value = serde_json::from_str(&line)?;
+                        if event["event"] == "error" {
+                            ensure!(
+                                event["message"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .contains("turn ended"),
+                                "unexpected diagnostic"
+                            );
+                            break;
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
+            }
             drop(viewer);
         }
         let armed: bool = store.call(move |db| Ok(db.query_row("SELECT arm_intent=1 AND exec_id='fake-exec' AND phase='started_unarmed' FROM shell_sessions WHERE attempt_id=?", [attempt.to_string()], |r| r.get(0))?)).await?;
@@ -877,7 +967,51 @@ mod stream_tests {
         let _ = server.await;
         store.close().await?;
         let reopened = Store::open(&cfg.main.storage.database, &root).await?;
+        let session: String = reopened
+            .call(move |db| {
+                Ok(db.query_row(
+                    "SELECT id FROM shell_sessions WHERE attempt_id=?",
+                    [attempt.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await?;
+        let session_id: Uuid = session.parse()?;
+        async fn receipt_status(store: &Store, session: Uuid) -> Result<Value> {
+            let (server, mut client) = UnixStream::pair()?;
+            let (admin, _receiver): (Commands, _) = mpsc::channel(1);
+            let store = store.clone();
+            let task = tokio::spawn(async move {
+                Socket::serve(
+                    server,
+                    &store,
+                    &admin,
+                    &crate::config::Environment::process(),
+                    &Arc::new(Semaphore::new(1)),
+                )
+                .await
+            });
+            client
+                .write_all(&serde_json::to_vec(&Request::ShellReceipt { session })?)
+                .await?;
+            client.write_all(b"\n").await?;
+            let mut data = Vec::new();
+            client.read_to_end(&mut data).await?;
+            task.await??;
+            match serde_json::from_slice::<Response>(&data)? {
+                Response::Report(value) => Ok(value),
+                _ => bail!("receipt response missing"),
+            }
+        }
+        assert_eq!(
+            receipt_status(&reopened, session_id).await?["cleanup"],
+            "unconfirmed"
+        );
         crate::runtime::shell_recovery::reconcile_receipts(&reopened, &root).await?;
+        assert_eq!(
+            receipt_status(&reopened, session_id).await?["cleanup"],
+            "confirmed"
+        );
         let verified: bool = reopened.call(move |db| Ok(db.query_row("SELECT k.verified_at_ms IS NOT NULL FROM shell_receipt_keys k JOIN shell_sessions s ON s.id=k.session_id WHERE s.attempt_id=?", [attempt.to_string()], |r| r.get(0))?)).await?;
         ensure!(
             verified,
@@ -972,7 +1106,7 @@ mod stream_tests {
             },
         )?;
         let original = rustix::termios::tcgetattr(&slave)?;
-        let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/verkstad");
+        let binary = built_binary("verkstad")?;
         let mut cli = tokio::process::Command::new("setsid")
             .arg("--ctty")
             .arg(&binary)
@@ -1070,6 +1204,104 @@ mod stream_tests {
         let restored = rustix::termios::tcgetattr(&slave)?;
         assert_eq!(restored.local_modes, original.local_modes);
         assert_eq!(restored.input_modes, original.input_modes);
+        for suspend_first in [true, false] {
+            let socket = Socket::bind(&config)?;
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let mock = tokio::spawn(async move {
+                let mut stream = socket.accept().await?;
+                let _ = read_line(&mut stream).await?;
+                stream.write_all(b"{\"event\":\"started\"}\n").await?;
+                let _ = ready_tx.send(());
+                let mut data = [0u8; 64];
+                while stream.read(&mut data).await? > 0 {}
+                Ok::<_, anyhow::Error>(())
+            });
+            let mut cli = tokio::process::Command::new("setsid")
+                .arg("--ctty")
+                .arg(&binary)
+                .arg("--config")
+                .arg(&config)
+                .arg("shell")
+                .arg(&attempt.to_string()[..8])
+                .stdin(std::process::Stdio::from(slave.try_clone()?))
+                .stdout(std::process::Stdio::from(slave.try_clone()?))
+                .stderr(std::process::Stdio::from(slave.try_clone()?))
+                .kill_on_drop(true)
+                .spawn()?;
+            tokio::time::timeout(Duration::from_secs(8), ready_rx).await??;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if rustix::termios::tcgetattr(&slave)?.local_modes != original.local_modes {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            let raw_pid = cli.id().context("CLI PID")?;
+            let pid = rustix::process::Pid::from_raw(i32::try_from(raw_pid)?)
+                .context("invalid CLI PID")?;
+            if suspend_first {
+                rustix::process::kill_process_group(pid, rustix::process::Signal::TSTP)?;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let status = fs::read_to_string(format!("/proc/{raw_pid}/status"))?;
+                        if status
+                            .lines()
+                            .any(|line| line.starts_with("State:") && line.contains("stopped"))
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
+                assert_eq!(
+                    rustix::termios::tcgetattr(&slave)?.local_modes,
+                    original.local_modes
+                );
+                rustix::process::kill_process_group(pid, rustix::process::Signal::CONT)?;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if rustix::termios::tcgetattr(&slave)?.local_modes != original.local_modes {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
+                rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
+            } else {
+                rustix::process::kill_process(pid, rustix::process::Signal::KILL)?;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(8), cli.wait()).await??;
+            tokio::time::timeout(Duration::from_secs(5), mock).await???;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let current = rustix::termios::tcgetattr(&slave)?;
+                    if current.local_modes == original.local_modes
+                        && current.input_modes == original.input_modes
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            let current = rustix::termios::tcgetattr(&slave)?;
+            assert_eq!(current.output_modes, original.output_modes);
+            assert_eq!(current.control_modes, original.control_modes);
+            assert_eq!(current.input_speed(), original.input_speed());
+            assert_eq!(current.output_speed(), original.output_speed());
+            assert_eq!(
+                format!("{:?}", current.special_codes),
+                format!("{:?}", original.special_codes)
+            );
+        }
         store.close().await?;
         Ok(())
     }
