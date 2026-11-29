@@ -108,6 +108,32 @@ pub(crate) async fn resolve_turn(path: &Path, reference: &str) -> Result<Uuid> {
     result
 }
 
+pub(crate) async fn turn_prefixes(
+    path: &Path,
+) -> Result<std::collections::HashMap<String, String>> {
+    let (_, store) = inspection(path).await?;
+    let result = store
+        .call(|db| {
+            let ids = rows(db, "SELECT id FROM attempts ORDER BY id", &[])?;
+            let ids: Vec<_> = ids.iter().filter_map(|row| row["id"].as_str()).collect();
+            let mut prefixes = std::collections::HashMap::new();
+            for (index, id) in ids.iter().enumerate() {
+                let mut len = 8;
+                while len < id.len()
+                    && (index > 0 && ids[index - 1].starts_with(&id[..len])
+                        || index + 1 < ids.len() && ids[index + 1].starts_with(&id[..len]))
+                {
+                    len += 1;
+                }
+                prefixes.insert((*id).to_owned(), id[..len].to_owned());
+            }
+            Ok(prefixes)
+        })
+        .await;
+    store.close().await?;
+    result
+}
+
 pub(crate) async fn turns(
     path: &Path,
     env: &Environment,

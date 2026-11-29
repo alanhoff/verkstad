@@ -165,6 +165,9 @@ pub fn display(report: &Value) -> String {
         if let Some(comment) = issue["block_comment_id"].as_str() {
             let _ = write!(out, "\n  Waiting for a reply to question {comment}");
         }
+        if let Some(question) = issue["block_question"].as_str() {
+            let _ = write!(out, "\n  Question: {question}");
+        }
         for a in issue["attempts"].as_array().into_iter().flatten() {
             let _ = write!(
                 out,
@@ -190,4 +193,154 @@ pub fn display(report: &Value) -> String {
         }
     }
     out
+}
+
+/// Format an overview for an interactive terminal. The complete report remains available
+/// through the detail view and JSON output.
+pub fn overview(
+    report: &Value,
+    width: usize,
+    prefixes: &std::collections::HashMap<String, String>,
+) -> String {
+    let mut out = format!("{} active admissions", report["admitted"]);
+    for incident in report["incidents"].as_array().into_iter().flatten() {
+        let _ = write!(out, "\nAttention: {}", field(incident, "detail"));
+    }
+    for finding in report["source_findings"].as_array().into_iter().flatten() {
+        let _ = write!(
+            out,
+            "\nWorkflow {} on hold: {}",
+            field(finding, "workflow_id"),
+            field(finding, "problem")
+        );
+    }
+    for failure in report["poll_failures"].as_array().into_iter().flatten() {
+        let _ = write!(
+            out,
+            "\nPolling {} failed {} time(s)",
+            field(failure, "workflow"),
+            failure["failures"]
+        );
+    }
+    if let Some(last) = report["config_reloads"].get(0)
+        && last["installed"] == 0
+    {
+        let _ = write!(
+            out,
+            "\nConfiguration reload rejected: {}",
+            field(last, "detail")
+        );
+    }
+    for issue in report["issues"].as_array().into_iter().flatten() {
+        let _ = write!(
+            out,
+            "\n{}  {}",
+            field(issue, "state"),
+            field(issue, "identifier")
+        );
+        if width >= 100 {
+            let _ = write!(
+                out,
+                "  {}  {}",
+                field(issue, "workflow_id"),
+                field(issue, "owner_agent_id")
+            );
+        }
+        if let Some(control) = issue["control_intent"].as_str() {
+            let _ = write!(out, "\n  Pending {control}");
+        }
+        if let Some(reason) = issue["block_question"]
+            .as_str()
+            .or_else(|| issue["wake_reason"].as_str())
+        {
+            let _ = write!(out, "\n  {reason}");
+        }
+        if !issue["wake_at_ms"].is_null() {
+            let _ = write!(out, "\n  Waits until {}", timestamp(&issue["wake_at_ms"]));
+        }
+        for turn in issue["attempts"].as_array().into_iter().flatten() {
+            let id = field(turn, "id");
+            let short = prefixes.get(id).map(String::as_str).unwrap_or(id);
+            let separator = if width < 60 { "\n  " } else { "  " };
+            let _ = write!(
+                out,
+                "{separator}turn {short}  {}  {}",
+                field(turn, "agent_id"),
+                duration(&turn["duration_ms"])
+            );
+        }
+    }
+    wrap(&out, width)
+}
+
+/// Wrap at word boundaries and split words that exceed the display width.
+pub fn wrap(text: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let width = width.max(2);
+    let mut result = String::new();
+    for (line_index, line) in text.split('\n').enumerate() {
+        if line_index > 0 {
+            result.push('\n');
+        }
+        let mut cells = 0;
+        for (index, word) in line.split(' ').enumerate() {
+            let word_width = unicode_width::UnicodeWidthStr::width(word);
+            if index > 0 {
+                if cells > 0 && cells + 1 + word_width > width {
+                    result.push('\n');
+                    cells = 0;
+                } else {
+                    result.push(' ');
+                    cells += 1;
+                }
+            }
+            for ch in word.chars() {
+                let size = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if cells + size > width {
+                    result.push('\n');
+                    cells = 0;
+                }
+                result.push(ch);
+                cells += size;
+            }
+        }
+    }
+    result
+}
+
+pub fn terminal_width() -> Option<usize> {
+    use std::io::IsTerminal;
+    let stdout = std::io::stdout();
+    stdout.is_terminal().then(|| {
+        rustix::termios::tcgetwinsize(&stdout)
+            .ok()
+            .map(|size| usize::from(size.ws_col))
+            .filter(|width| *width > 0)
+            .unwrap_or(80)
+    })
+}
+
+#[cfg(test)]
+mod rendering_tests {
+    use super::*;
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn overview_fits_narrow_terminals_and_keeps_unambiguous_turns() {
+        let id = "abcdef12-1234-1234-1234-123456789abc";
+        let report = json!({"admitted":1,"incidents":[],"source_findings":[],"poll_failures":[],"config_reloads":[],"issues":[{"state":"running","identifier":"非常に長い識別子 e\u{301} abcdefghijklmnopqrstuvwxyz","workflow_id":"workflow","owner_agent_id":"agent","attempts":[{"id":id,"agent_id":"code-agent","duration_ms":72000}]}]});
+        let prefixes = [(id.to_owned(), "abcdef12".to_owned())]
+            .into_iter()
+            .collect();
+        for width in [40, 60, 80, 120] {
+            let rendered = overview(&report, width, &prefixes);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| UnicodeWidthStr::width(line) <= width),
+                "{rendered}"
+            );
+            assert!(rendered.contains("abcdef12"));
+        }
+    }
 }

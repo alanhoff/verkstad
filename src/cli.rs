@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
     about = "Coordinate local agent jobs for issues"
 )]
 pub struct Cli {
-    /// Main YAML configuration. Defaults to $XDG_CONFIG_HOME/verkstad/verkstad.local.yaml
-    /// with an absolute XDG_CONFIG_HOME, or ~/.config/verkstad/verkstad.local.yaml.
+    /// Main YAML configuration (defaults to the Verkstad file in your XDG config directory).
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
     /// Read environment references from this file (defaults to .env beside the main YAML).
@@ -238,7 +237,20 @@ impl Cli {
                 {
                     issues.retain(|issue| issue["state"].as_str() == Some(state));
                 }
-                return self.output(&crate::status::display(&report), report);
+                let display = if !self.json {
+                    match crate::status::terminal_width() {
+                        Some(width) if selected.is_none() => crate::status::overview(
+                            &report,
+                            width,
+                            &crate::operator::turn_prefixes(config_path).await?,
+                        ),
+                        Some(width) => crate::status::wrap(&crate::status::display(&report), width),
+                        None => crate::status::display(&report),
+                    }
+                } else {
+                    String::new()
+                };
+                return self.output(&display, report);
             }
             _ => {}
         }

@@ -193,8 +193,9 @@ Each profile has a separate login at `<database-path>.profiles/<profile-id>/auth
 
 | Command | What to inspect or change |
 | --- | --- |
-| `verkstad status ISSUE_UUID` | Source, display identifier and URL; source status, Verkstad state, wake time and recent turns. Omit the UUID to list all issues. |
-| `verkstad logs TURN_UUID` | A turn's final message, retained stdout and stderr, and metadata. Obtain its UUID from status. |
+| `verkstad status ISSUE` | Source, display identifier and URL; source status, Verkstad state, wake time and recent turns. Omit the issue to list all issues; use `--state waiting` to filter. |
+| `verkstad turns ISSUE --state succeeded --limit 1` | Find a previous turn. Use `--before TURN` to page backwards. |
+| `verkstad logs TURN` | A turn's final message, retained stdout and stderr, and metadata. Obtain its ID from status or turns. |
 | `verkstad pause ISSUE_UUID` | Stop the running turn and hold the issue. Its declared step is lost. |
 | `verkstad resume ISSUE_UUID` | Resume a paused issue, preserving any outstanding schedule or blocking question. |
 | `verkstad cancel ISSUE_UUID` | Stop the running turn and future work for the issue. |
@@ -202,6 +203,8 @@ Each profile has a separate login at `<database-path>.profiles/<profile-id>/auth
 | `verkstad cleanup ISSUE_UUID --confirm` | Remove a finished issue's native state, job directories and caches. |
 
 Add `--json` for machine-readable output.
+
+An issue can be specified by its UUID, exact source identifier (such as `owner/repo#22`), or source URL. Quote identifiers containing `#` in the shell. Turn commands accept a full UUID or an unambiguous prefix of at least eight characters; ambiguous references list the matching IDs.
 
 The default `storage.retain_workspaces: true` requires an explicit cleanup. Set it to `false` to reclaim a done or cancelled issue's caches automatically. Both paths keep the repositories, artifacts, scratchpad, session archives and each turn's retained output.
 

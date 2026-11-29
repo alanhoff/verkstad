@@ -238,6 +238,7 @@ dependencies = [
  "anstyle",
  "clap_lex",
  "strsim",
+ "terminal_size",
 ]
 
 [[package]]
@@ -396,37 +397,6 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys",
-]
-
-[[package]]
-name = "verkstad"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "bollard",
- "chrono",
- "chrono-tz",
- "clap",
- "csv",
- "dotenvy",
- "futures-util",
- "hex",
- "http-body-util",
- "hyper",
- "hyper-util",
- "reqwest",
- "rusqlite",
- "rustix",
- "schemars",
- "serde",
- "serde-saphyr",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "url",
- "uuid",
 ]
 
 [[package]]
@@ -1522,6 +1492,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "terminal_size"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
+dependencies = [
+ "rustix",
+ "windows-sys",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1740,6 +1720,38 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "verkstad"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bollard",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "csv",
+ "dotenvy",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "rusqlite",
+ "rustix",
+ "schemars",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "unicode-width",
+ "url",
+ "uuid",
+]
 
 [[package]]
 name = "want"
