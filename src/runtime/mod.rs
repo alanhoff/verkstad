@@ -12,3 +12,5 @@ pub(crate) mod live_logs;
 pub mod maintenance;
 
 pub mod shell;
+
+pub mod shell_reaper;
