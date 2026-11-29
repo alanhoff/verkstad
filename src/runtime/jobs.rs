@@ -9,7 +9,9 @@ use super::coordinator::Coordinator;
 use super::engine::{JobSpec, ProviderImage};
 use super::sandbox;
 use super::workspace::{PreparedWorkspace, Workspace};
-use crate::config::{Environment, LoadedConfig, Profile, ProfileAuth, Provider};
+use crate::config::{
+    Environment, LoadedConfig, Profile, ProfileAuth, Provider, bridge::BridgeDirectory,
+};
 use crate::domain::{IssueSnapshot, sha256};
 use crate::providers::{self, GATEWAY_TOKEN_ENV};
 use crate::scheduler::admission::{self, Attempt};
@@ -43,6 +45,10 @@ struct Launch {
     timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     persistent_home: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_auth: Option<ProfileAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_bridge: Option<BridgeDirectory>,
 }
 
 async fn load(store: &Store, id: &str) -> Result<Option<Launch>> {
@@ -152,7 +158,7 @@ fn configured_environment(
     for (name, binding) in profile.environment.iter().chain(
         match &profile.auth {
             ProfileAuth::Env { env } => Some(env),
-            ProfileAuth::StateDirectory { .. } => None,
+            ProfileAuth::StateDirectory { .. } | ProfileAuth::Bridge {} => None,
         }
         .into_iter()
         .flatten(),
@@ -165,6 +171,11 @@ fn configured_environment(
             "profile attempts to overwrite workspace environment {name}"
         );
         vars.insert(name.clone(), resolved.into());
+    }
+    if matches!(profile.auth, ProfileAuth::Bridge {}) {
+        // Docker also inherits image ENV defaults. Empty overrides keep those keys out of Codex auth.
+        vars.insert("CODEX_API_KEY".into(), String::new());
+        vars.insert("OPENAI_API_KEY".into(), String::new());
     }
     Ok(vars)
 }
@@ -298,19 +309,39 @@ async fn materialize(
     a: &Attempt,
     ws: &Workspace,
     now: i64,
-) -> Result<Option<(Launch, PreparedWorkspace)>> {
-    let profile = cfg
+) -> Result<Option<(Launch, PreparedWorkspace, Profile)>> {
+    let mut profile = cfg
         .main
         .profiles
         .get(&a.profile_id)
-        .context("bound profile is missing")?;
+        .context("bound profile is missing")?
+        .clone();
     let job: Uuid = a.id.parse()?;
-    if let Some(run) = load(&coord.store, &a.id).await? {
+    let recorded = load(&coord.store, &a.id).await?;
+    if let Some(auth) = recorded.as_ref().and_then(|run| run.profile_auth.as_ref()) {
+        profile.auth = auth.clone();
+    }
+    if a.codex_bridge.is_some() {
+        ensure!(
+            profile.provider == Provider::Codex,
+            "Codex bridge turn requires a Codex profile"
+        );
+        profile.auth = ProfileAuth::Bridge {};
+    }
+    ensure!(
+        matches!(profile.auth, ProfileAuth::Bridge {}) == a.codex_bridge.is_some(),
+        "the turn was admitted with a different authentication mode"
+    );
+    if let Some(run) = recorded {
+        ensure!(
+            run.codex_bridge == a.codex_bridge,
+            "bridge mount differs from the admitted turn"
+        );
         cleanup::track(&coord.store, a, profile.provider).await?;
         let workspace = ws.prepare(
             pinned,
             &a.agent_id,
-            profile,
+            &profile,
             &run.session.id,
             job,
             run.persistent_home,
@@ -319,7 +350,7 @@ async fn materialize(
             run.persistent_home == workspace.persistent_home,
             "persisted issue home mounts are unavailable"
         );
-        return Ok(Some((run, workspace)));
+        return Ok(Some((run, workspace, profile)));
     }
     let scripts = pinned.workflows[&a.workflow_id]
         .sandbox
@@ -330,28 +361,35 @@ async fn materialize(
         coord.engine.provider_image(&profile.image).await?
     } else {
         let Some(image) =
-            sandbox::prepare(coord, (cfg, pinned), env, (a, ws), profile, scripts, now).await?
+            sandbox::prepare(coord, (cfg, pinned), env, (a, ws), &profile, scripts, now).await?
         else {
             return Ok(None);
         };
         image
     };
     cleanup::track(&coord.store, a, profile.provider).await?;
-    Ok(Some(
-        create_launch(&coord.store, (cfg, pinned), env, a, ws, now, image).await?,
-    ))
+    let (run, workspace) = create_launch(
+        &coord.store,
+        (cfg, pinned, &profile),
+        env,
+        a,
+        ws,
+        now,
+        image,
+    )
+    .await?;
+    Ok(Some((run, workspace, profile)))
 }
 
 async fn create_launch(
     store: &Store,
-    (cfg, pinned): (&LoadedConfig, &LoadedConfig),
+    (cfg, pinned, profile): (&LoadedConfig, &LoadedConfig, &Profile),
     env: &Environment,
     a: &Attempt,
     ws: &Workspace,
     now: i64,
     image: ProviderImage,
 ) -> Result<(Launch, PreparedWorkspace)> {
-    let profile = &cfg.main.profiles[&a.profile_id];
     let job: Uuid = a.id.parse()?;
     ensure!(
         image.provider == profile.provider.name(),
@@ -389,6 +427,8 @@ async fn create_launch(
             .job_timeout_seconds
             .or(cfg.main.runtime.default_job_timeout_seconds),
         persistent_home: workspace.persistent_home,
+        profile_auth: Some(profile.auth.clone()),
+        codex_bridge: a.codex_bridge.clone(),
     };
     let attempt = a.clone();
     let copy = run.clone();
@@ -474,12 +514,9 @@ async fn launch_bound(
         ws.root == a.workspace_path,
         "workspace does not match issue admission"
     );
-    let profile = cfg
-        .main
-        .profiles
-        .get(&a.profile_id)
-        .context("missing provider profile")?;
-    let Some((run, mut prepared)) = materialize(coord, cfg, pinned, env, a, &ws, now).await? else {
+    let Some((run, mut prepared, profile)) =
+        materialize(coord, cfg, pinned, env, a, &ws, now).await?
+    else {
         return Ok(());
     };
     let workflow_mounts = if let Some(sandbox) = &pinned.workflows[&a.workflow_id].sandbox {
@@ -489,15 +526,18 @@ async fn launch_bound(
         Vec::new()
     };
     let token = gateway_token(&coord.store, &a.id).await?;
+    let metadata = std::fs::metadata(&ws.root)?;
+    if let Some(bridge) = &run.codex_bridge {
+        ws.stage_bridge(bridge, &run.session.id, a.id.parse()?, metadata.uid())?;
+    }
     ws.stage(&mut prepared, &run.prompt, &gitconfig(cfg, env, &token)?)?;
-    let mut environment = configured_environment(profile, env, prepared.environment)?;
+    let mut environment = configured_environment(&profile, env, prepared.environment)?;
     environment.insert(GATEWAY_TOKEN_ENV.into(), token);
     environment.insert(
         "GIT_CONFIG_GLOBAL".into(),
         format!("/workspace/jobs/{}/gitconfig", a.id),
     );
-    let metadata = std::fs::metadata(&ws.root)?;
-    let (memory_bytes, nano_cpus) = resource_limits(profile)?;
+    let (memory_bytes, nano_cpus) = resource_limits(&profile)?;
     let job = JobSpec {
         workspace: ws.root,
         image: run.image_digest,
@@ -509,6 +549,7 @@ async fn launch_bound(
         network_disabled: false,
         extra_mounts: prepared.mounts,
         workflow_mounts,
+        codex_bridge: run.codex_bridge,
     };
     coord.ensure_started(a, &job, now).await
 }

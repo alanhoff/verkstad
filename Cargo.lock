@@ -417,6 +417,7 @@ dependencies = [
  "hyper-util",
  "reqwest",
  "rusqlite",
+ "rustix",
  "schemars",
  "serde",
  "serde-saphyr",

@@ -188,7 +188,14 @@ pub async fn finish(
     let logs = coord.engine.logs(&identity, &c.id).await?;
     let job = a.id.parse()?;
     let provider = run.session.provider;
-    let scrub_credentials = ws.credential_redactor(provider, job)?;
+    let refreshed = if let Some(bridge) = &run.codex_bridge {
+        let uid = std::fs::metadata(&ws.root)?.uid();
+        bridge.read_document(uid).ok()
+    } else {
+        None
+    };
+    let scrub_credentials =
+        ws.credential_redactor_with_refresh(provider, job, refreshed.as_ref())?;
     let scrub = |text: &str| scrub_credentials(&redacted(env, cfg, text));
     let stdout = scrub(&String::from_utf8_lossy(&logs.stdout));
     let stderr = scrub(&String::from_utf8_lossy(&logs.stderr));
@@ -196,7 +203,13 @@ pub async fn finish(
     retain(&coord.store, &ws, a, "stderr.log", stderr.as_bytes())?;
     let last_message = if provider == Provider::Codex {
         match ws.read_job_file(job, "last-message.md") {
-            Ok(bytes) => Some(scrub(&String::from_utf8_lossy(&bytes))),
+            Ok(bytes) => {
+                let message = scrub(&String::from_utf8_lossy(&bytes));
+                if run.codex_bridge.is_some() {
+                    ws.write_job_file(job, "last-message.md", message.as_bytes())?;
+                }
+                Some(message)
+            }
             Err(error)
                 if error.chain().any(|e| {
                     e.downcast_ref::<std::io::Error>()

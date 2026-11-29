@@ -1,6 +1,6 @@
 //! Durable admission and ownership of one turn per issue, and what happens when a turn ends.
 use super::waits::{self, wake};
-use crate::config::{LoadedConfig, Workflow};
+use crate::config::{LoadedConfig, ProfileAuth, Workflow, bridge::BridgeDirectory};
 use crate::domain::IssueSnapshot;
 use crate::observability::{event, record_event};
 use crate::store::Store;
@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
 
 /// The persisted turn identity used by recovery, including before a Docker ID is known.
 #[derive(Debug, Clone, Serialize)]
@@ -27,11 +30,13 @@ pub struct Attempt {
     pub workflow_id: String,
     pub owner_agent_id: String,
     pub created_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_bridge: Option<BridgeDirectory>,
 }
 
 const ATTEMPT: &str = "SELECT a.id,a.issue_id,a.agent_id,a.profile_id,a.state,
     a.container_name,a.config_revision,i.workspace_path,a.docker_id,a.prompt,
-    i.workflow_id,i.owner_agent_id,a.created_at_ms
+    i.workflow_id,i.owner_agent_id,a.created_at_ms,a.codex_bridge_directory
     FROM attempts a JOIN issues i ON i.id=a.issue_id";
 
 fn attempt_row(row: &Row<'_>) -> rusqlite::Result<Attempt> {
@@ -49,6 +54,9 @@ fn attempt_row(row: &Row<'_>) -> rusqlite::Result<Attempt> {
         workflow_id: row.get(10)?,
         owner_agent_id: row.get(11)?,
         created_at_ms: row.get(12)?,
+        codex_bridge: row
+            .get::<_, Option<String>>(13)?
+            .map(|dir| BridgeDirectory(dir.into())),
     })
 }
 
@@ -133,25 +141,61 @@ pub(crate) fn ingest_tx(
 
 /// Admit one turn for the most urgent enabled run while capacity remains.
 pub async fn admit_next(store: &Store, cfg: &LoadedConfig, now: i64) -> Result<Option<Attempt>> {
+    admit_with_bridge(store, cfg, now, BridgeDirectory::for_supervisor).await
+}
+
+pub(crate) async fn admit_with_bridge(
+    store: &Store,
+    cfg: &LoadedConfig,
+    now: i64,
+    resolve_bridge: impl FnOnce() -> Result<BridgeDirectory>,
+) -> Result<Option<Attempt>> {
     let cap = cfg.main.runtime.max_active_issues;
     let aging_ms = i64::try_from(cfg.main.runtime.priority_aging_seconds)?
         .saturating_mul(1000)
         .max(1);
     let enabled = serde_json::to_string(&cfg.workflows.keys().collect::<Vec<_>>())?;
+    let bridge_profiles: Vec<_> = cfg
+        .main
+        .profiles
+        .iter()
+        .filter(|(_, profile)| matches!(profile.auth, ProfileAuth::Bridge {}))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let bridge_path = if bridge_profiles.is_empty() {
+        None
+    } else {
+        Some(
+            resolve_bridge()?
+                .0
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("bridge authentication requires a UTF-8 host path"))?,
+        )
+    };
     store.transaction(move |tx| {
+        let busy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attempts WHERE codex_bridge_directory=?1 AND ended_at_ms IS NULL)",
+            [bridge_path.as_deref()], |row| row.get(0),
+        )?;
+        let excluded = if busy { serde_json::to_string(&bridge_profiles)? } else { "[]".into() };
         let selected = tx.query_row(
-            "SELECT i.id,i.owner_agent_id,i.config_revision,i.next_step_json FROM issues i
+            "SELECT i.id,i.owner_agent_id,i.config_revision,i.next_step_json,role.value->>'profile'
+             FROM issues i JOIN config_revisions r ON r.id=i.config_revision
+             JOIN json_each(r.sanitized_config_json,'$.roles') role
+               ON role.key=COALESCE(i.next_step_json->>'agent',i.owner_agent_id)
              WHERE i.state='ready' AND i.ready_at_ms <= ?1 AND i.control_intent IS NULL
                AND i.workflow_id IN (SELECT value FROM json_each(?4))
+               AND role.value->>'profile' NOT IN (SELECT value FROM json_each(?5))
                AND NOT EXISTS (SELECT 1 FROM source_findings f WHERE f.workflow_id=i.workflow_id)
                AND (SELECT COUNT(*) FROM active_issues) < ?2
                AND NOT EXISTS (SELECT 1 FROM runtime_incidents WHERE resolved_ms IS NULL)
                AND NOT EXISTS (SELECT 1 FROM active_issues WHERE issue_id=i.id)
              ORDER BY MAX(1, (CASE i.priority WHEN 0 THEN 5 ELSE i.priority END) -
                              ((?1 - i.ready_at_ms) / ?3)), i.ready_at_ms, i.id LIMIT 1",
-            params![now, cap, aging_ms, enabled], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,Option<String>>(3)?)),
+            params![now, cap, aging_ms, enabled, excluded], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,String>(4)?)),
         ).optional()?;
-        let Some((issue, owner, revision, declared)) = selected else { return Ok(None) };
+        let Some((issue, owner, revision, declared, profile)) = selected else { return Ok(None) };
         let (agent, prompt, selected_by) = match declared {
             Some(raw) => match serde_json::from_str::<Declared>(&raw)? {
                 Declared { attempt, step: Step::NextTurn { agent, prompt } } => (agent.unwrap_or(owner), prompt, Some(attempt)),
@@ -159,19 +203,15 @@ pub async fn admit_next(store: &Store, cfg: &LoadedConfig, now: i64) -> Result<O
             },
             None => (owner, None, None),
         };
-        let profile: String = tx.query_row(
-            "SELECT role.value->>'profile' FROM config_revisions r, json_each(r.sanitized_config_json,'$.roles') role
-             WHERE r.id=?1 AND role.key=?2",
-            params![revision, agent], |row| row.get(0),
-        )?;
+        let reservation = bridge_path.as_deref().filter(|_| bridge_profiles.contains(&profile));
         tx.execute("INSERT INTO active_issues(issue_id,admitted_at_ms) VALUES(?,?)", params![issue, now])?;
         tx.execute("UPDATE issues SET state='running',ready_at_ms=NULL,next_step_json=NULL,updated_at_ms=?2 WHERE id=?1",
             params![issue, now])?;
         let job = Uuid::new_v4();
         let id = job.to_string();
-        tx.execute("INSERT INTO attempts(id,issue_id,agent_id,profile_id,prompt,config_revision,state,container_name,created_at_ms)
-            VALUES(?1,?2,?3,?4,?5,?6,'launch_intent',?7,?8)",
-            params![id,issue,agent,profile,prompt,revision,format!("verkstad-job-{}", job.simple()),now])?;
+        tx.execute("INSERT INTO attempts(id,issue_id,agent_id,profile_id,prompt,config_revision,state,container_name,created_at_ms,codex_bridge_directory)
+            VALUES(?1,?2,?3,?4,?5,?6,'launch_intent',?7,?8,?9)",
+            params![id,issue,agent,profile,prompt,revision,format!("verkstad-job-{}", job.simple()),now,reservation])?;
         tx.execute("INSERT INTO workspace_claims(issue_id,attempt_id,acquired_at_ms) VALUES(?,?,?)", params![issue,id,now])?;
         event(tx, &issue, "turn_admitted", json!({"attempt_id":id,"agent_id":agent,"selected_by":selected_by}), now)?;
         Ok(Some(tx.query_row(&format!("{ATTEMPT} WHERE a.id=?1"), [id], attempt_row)?))

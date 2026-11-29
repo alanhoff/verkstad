@@ -169,6 +169,27 @@ Keep source and git credentials on the supervisor host. CSV itself needs no toke
 
 Workflows can name different credential variables. If they need separate job or git permissions, run them in separate installations. Give each its own config, private environment file and scoped credentials. Use separate `storage.database` and `storage.workspace_root` paths and separate `gateway.listen` addresses with matching `gateway.container_url` values. Set source scopes and filters so no issue matches both installations. Each supervisor only checks for overlapping workflows within its own installation.
 
+### Codex bridge authentication
+
+Choose `auth: {kind: bridge}` under `profiles.codex` to use the supervisor user's file-based ChatGPT login. This mode uses the Codex provider and skips its API-key binding. The API-key mode remains the default in generated configurations.
+
+1. On the Docker host, sign in to Codex with ChatGPT as the supervisor user. Use a host Codex CLI that follows auth-file symlinks when refreshing, such as the `0.172.0` version pinned by the provider image. Select `cli_auth_credentials_store = "file"` in the host Codex configuration and confirm that `~/.codex/auth.json` is a regular file.
+2. During one-time setup, with Codex and bridge turns stopped, move the file into a private subdirectory. Run these commands in order if `verkstad-auth/auth.json` does not exist yet.
+
+   ```sh
+   cd ~/.codex
+   install -d -m 700 verkstad-auth
+   chmod 600 auth.json
+   mv -i auth.json verkstad-auth/auth.json
+   ln -s verkstad-auth/auth.json auth.json
+   ```
+
+3. Replace the Codex profile's `auth` block with `auth: {kind: bridge}`. Run `verkstad doctor --profile codex` before starting the supervisor. The credential directory must be visible to the Docker daemon and writable by the UID used by jobs.
+
+Bridge turns share the dedicated `~/.codex/verkstad-auth` directory read-write. Codex can atomically replace the credential there while continuing to store each turn's configuration and sessions in its own `CODEX_HOME`. Use bridge mode for trusted workflows because job processes can read and change the shared login. One supervisor queues its bridge turns. Use the same login from host Codex or another supervisor between bridge turns to avoid concurrent refresh requests.
+
+To sign out of the shared login, stop bridge turns and run `codex logout` with `CODEX_HOME` set to the dedicated backing directory and file storage selected. Signing out through the usual Codex home can remove the symlink while leaving the backing file on disk. Restore the symlink and sign in again before resuming bridge turns. To return to API-key auth, restore the original `auth` block and provide the configured key. After existing bridge turns finish, replace the host symlink with the backing file to restore the usual host layout.
+
 ## Commands during a run
 
 | Command | What to inspect or change |

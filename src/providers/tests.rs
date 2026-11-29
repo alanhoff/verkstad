@@ -18,6 +18,29 @@ fn lines(events: &[Value]) -> Vec<u8> {
 }
 
 #[test]
+fn bridge_selects_file_credentials_on_initial_and_resumed_invocations() -> Result<()> {
+    let mut profile = config().profiles["codex"].clone();
+    for resume in [None, Some(SESSION)] {
+        let args = prepare(&profile, Uuid::new_v4(), resume, "", &[], "")?;
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.starts_with("cli_auth_credentials_store="))
+        );
+    }
+    profile.auth = ProfileAuth::Bridge {};
+    for resume in [None, Some(SESSION)] {
+        let args = prepare(&profile, Uuid::new_v4(), resume, "", &[], "")?;
+        assert!(
+            args.windows(2)
+                .any(|arg| arg == ["-c", "cli_auth_credentials_store=\"file\""])
+        );
+        assert_eq!(args.iter().any(|arg| arg == SESSION), resume.is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn mcp_clients_use_the_turns_token_environment_variable() -> Result<()> {
     let cfg = config();
     let attempt = Uuid::new_v4();

@@ -8,6 +8,24 @@ use std::{
 };
 use uuid::Uuid;
 
+const BRIDGE_REDACTION: &str = "bridge-redaction.json";
+
+fn credential_values(auth: &Value) -> impl Iterator<Item = &str> {
+    [
+        "/OPENAI_API_KEY",
+        "/tokens/access_token",
+        "/tokens/refresh_token",
+        "/tokens/id_token",
+        "/agent_identity",
+        "/agent_identity/agent_private_key",
+        "/claudeAiOauth/accessToken",
+        "/claudeAiOauth/refreshToken",
+    ]
+    .into_iter()
+    .filter_map(|field| auth.pointer(field).and_then(Value::as_str))
+    .filter(|secret| !secret.is_empty())
+}
+
 pub(super) fn credential_file(provider: Provider) -> &'static str {
     match provider {
         Provider::Codex => "auth.json",
@@ -144,27 +162,36 @@ impl Workspace {
         provider: Provider,
         attempt: Uuid,
     ) -> Result<impl Fn(&str) -> String + use<>> {
-        let credential = credential_file(provider);
-        let cred_rel = job(attempt).join("credential").join(credential);
+        self.credential_redactor_with_refresh(provider, attempt, None)
+    }
+
+    pub(super) fn stage_bridge_redaction(&self, attempt: Uuid, login: &Value) -> Result<()> {
+        let path = job(attempt).join("credential").join(BRIDGE_REDACTION);
+        let secrets: Vec<_> = credential_values(login).collect();
+        files::seed(&self.private, &path, &serde_json::to_vec(&secrets)?)
+    }
+
+    pub(crate) fn credential_redactor_with_refresh(
+        &self,
+        provider: Provider,
+        attempt: Uuid,
+        refreshed: Option<&Value>,
+    ) -> Result<impl Fn(&str) -> String + use<>> {
+        let dir = job(attempt).join("credential");
+        let cred_rel = dir.join(credential_file(provider));
         let mut secrets = Vec::new();
         if self.private.join(&cred_rel).try_exists()? {
             let auth: Value = serde_json::from_slice(&files::read(&self.private, &cred_rel)?)?;
-            for field in [
-                "/OPENAI_API_KEY",
-                "/tokens/access_token",
-                "/tokens/refresh_token",
-                "/tokens/id_token",
-                "/claudeAiOauth/accessToken",
-                "/claudeAiOauth/refreshToken",
-            ] {
-                if let Some(s) = auth
-                    .pointer(field)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    secrets.push(s.to_owned());
-                }
-            }
+            secrets.extend(credential_values(&auth).map(str::to_owned));
+        }
+        let bridge = dir.join(BRIDGE_REDACTION);
+        if self.private.join(&bridge).try_exists()? {
+            let initial: Vec<String> =
+                serde_json::from_slice(&files::read(&self.private, &bridge)?)?;
+            secrets.extend(initial);
+        }
+        if let Some(auth) = refreshed {
+            secrets.extend(credential_values(auth).map(str::to_owned));
         }
         secrets.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
         Ok(move |text: &str| {
@@ -179,6 +206,9 @@ impl Workspace {
         if self.private.join(&parent).is_dir() {
             let dir = files::directory(&self.private, &parent, false)?;
             remove_file_if_any(&dir, credential_file(provider))?;
+            if provider == Provider::Codex {
+                remove_file_if_any(&dir, BRIDGE_REDACTION)?;
+            }
         }
         Ok(())
     }

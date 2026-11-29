@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/0001_initial.sql"),
     include_str!("../../migrations/0002_sandbox_steps.sql"),
+    include_str!("../../migrations/0003_codex_bridge.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
