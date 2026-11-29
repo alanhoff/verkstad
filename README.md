@@ -10,3 +10,7 @@ target/debug/verkstad --help
 ```
 
 The [setup guide](docs/setup.md) covers workflow configuration, credentials, job images, MCP servers and operator commands.
+
+## License
+
+Verkstad is licensed under the [ISC License](LICENSE).
