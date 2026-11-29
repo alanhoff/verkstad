@@ -137,12 +137,13 @@ async fn serve_controls(
     admin: Commands,
 ) -> Result<()> {
     let mut clients = JoinSet::new();
+    let live_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     loop {
         tokio::select! {
             stream=socket.accept(),if clients.len()<64=>{
                 let stream=stream?;
-                let store=store.clone();let sender=admin.clone();
-                clients.spawn(async move{Socket::serve(stream,&store,&sender).await});
+                let store=store.clone();let sender=admin.clone();let env=env.clone();let live_slots=live_slots.clone();
+                clients.spawn(async move{Socket::serve(stream,&store,&sender,&env,&live_slots).await});
             },
             Some(result)=clients.join_next()=>{
                 if let Err(e)=result?{

@@ -6,3 +6,5 @@ pub(crate) mod sandbox;
 pub mod workspace;
 
 pub mod stream_redaction;
+
+pub(crate) mod live_logs;

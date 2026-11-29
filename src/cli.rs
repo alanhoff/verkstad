@@ -209,6 +209,18 @@ impl Cli {
                     crate::operator::tail_logs(&mut report, *tail);
                 }
                 if *follow {
+                    if !matches!(
+                        report["state"].as_str(),
+                        Some("succeeded" | "failed" | "cancelled")
+                    ) {
+                        return crate::control::follow(
+                            config_path,
+                            attempt,
+                            tail.unwrap_or(20),
+                            self.json,
+                        )
+                        .await;
+                    }
                     let events = crate::operator::retained_log_events(&report)?;
                     for event in events {
                         if self.json {

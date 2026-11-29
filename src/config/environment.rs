@@ -13,6 +13,28 @@ pub struct Environment {
 }
 
 impl Environment {
+    pub(crate) fn stream_secrets(&self, cfg: &super::LoadedConfig) -> Vec<Vec<u8>> {
+        let mut names = super::credential_variables(&cfg.main, &cfg.workflows);
+        names.extend(
+            cfg.main
+                .profiles
+                .values()
+                .flat_map(|p| p.environment.values().map(|v| v.from_env.as_str())),
+        );
+        names.extend(
+            cfg.mcp_servers
+                .values()
+                .filter_map(|server| server.bearer_token_env.as_deref()),
+        );
+        names.extend(cfg.main.gateway.operator_token_env.as_deref());
+        self.values
+            .iter()
+            .filter(|(name, value)| {
+                !value.is_empty() && (sensitive_name(name) || names.contains(&name.as_str()))
+            })
+            .map(|(_, value)| value.as_bytes().to_vec())
+            .collect()
+    }
     pub fn process() -> Self {
         Self {
             values: env::vars_os()
