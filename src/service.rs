@@ -50,6 +50,8 @@ async fn supervise(
     let mut ticker = interval(Duration::from_secs(cfg.main.runtime.scheduler_tick_seconds));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut reconnect = Instant::now();
+    let mut shell_recovery = interval(Duration::from_secs(30));
+    shell_recovery.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _=term.recv()=>break,
@@ -94,6 +96,13 @@ async fn supervise(
             _=tokio::time::sleep_until(reconnect),if coord.is_none()=>{
                 coord = connect(store,&cfg,env).await?;
                 reconnect=Instant::now()+Duration::from_secs(cfg.main.transport.backoff_initial_seconds);
+            }
+            _=shell_recovery.tick(), if coord.is_some()=>{
+                if let Some(c) = &coord
+                    && let Err(error) = crate::runtime::shell_recovery::reconcile(&c.engine, &c.store, c.installation).await
+                {
+                    eprintln!("{}", json!({"event":"shell_recovery_error", "error":env.redact(&format!("{error:#}"))}));
+                }
             }
             _=ticker.tick()=>{
                 let result = async {
@@ -142,6 +151,8 @@ async fn connect(
     };
     jobs::recover_cleanup(&coord, cfg).await?;
     recover_imports(&coord, cfg, env).await?;
+    crate::runtime::shell_recovery::reconcile(&coord.engine, &coord.store, coord.installation)
+        .await?;
     eprintln!(
         "{}",
         json!({"event":"supervisor_started","installation":coord.installation,"config":cfg.hash})

@@ -17,3 +17,5 @@ pub mod shell_reaper;
 
 #[doc(hidden)]
 pub mod shell_access;
+
+pub(crate) mod shell_recovery;
