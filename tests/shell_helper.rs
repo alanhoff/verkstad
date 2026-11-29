@@ -555,3 +555,88 @@ async fn journalled_session_disconnect_expires_lease_and_spares_provider() -> Re
     store.close().await?;
     Ok(())
 }
+
+#[test]
+fn real_helper_receipt_survives_either_owner_loss_and_rejects_wrong_identity() -> Result<()> {
+    use uuid::Uuid;
+    use verkstad::runtime::shell_receipt::{self, Identity, Spec};
+    for kill_inner in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let spec = Spec {
+            identity: Identity {
+                session: Uuid::new_v4(),
+                attempt: Uuid::new_v4(),
+                container: "a".repeat(64),
+                generation: "generation-1".into(),
+                exec: "exec-1".into(),
+            },
+            key: hex::encode([42u8; 32]),
+            directory: temp.path().canonicalize()?.to_string_lossy().into_owned(),
+        };
+        let mut helper = Helper::start()?;
+        ensure!(
+            !shell_receipt::verify(&spec)?,
+            "unexpected receipt before arm"
+        );
+        helper.send(json!({"type":"arm","rows":12,"columns":40,"receipt":spec}))?;
+        let file = temp.path().join("pid");
+        helper.command(&format!(
+            "setsid /bin/sh -c 'echo $$ > {}; exec sleep 30' &\n",
+            file.display()
+        ))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid: i32 = loop {
+            if let Ok(text) = fs::read_to_string(&file)
+                && let Ok(id) = text.trim().parse()
+            {
+                break id;
+            }
+            ensure!(Instant::now() < deadline, "child not started");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let child = process::pidfd_open(Pid::from_raw(pid).context("pid")?, PidfdFlags::empty())?;
+        if kill_inner {
+            let path = format!(
+                "/proc/{}/task/{}/children",
+                helper.child.id(),
+                helper.child.id()
+            );
+            let id: i32 = fs::read_to_string(path)?
+                .split_whitespace()
+                .next()
+                .context("inner")?
+                .parse()?;
+            let fd =
+                process::pidfd_open(Pid::from_raw(id).context("inner pid")?, PidfdFlags::empty())?;
+            process::pidfd_send_signal(&fd, Signal::KILL)?;
+        } else {
+            helper.child.kill()?;
+            let _ = helper.child.wait()?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(7);
+        loop {
+            if shell_receipt::verify(&spec).unwrap_or(false) {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "receipt missing after owner loss"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        ensure!(
+            matches!(
+                process::pidfd_send_signal(&child, Signal::CONT),
+                Err(rustix::io::Errno::SRCH)
+            ),
+            "child survived receipt"
+        );
+        let mut wrong = spec.clone();
+        wrong.key = hex::encode([43u8; 32]);
+        ensure!(!shell_receipt::verify(&wrong)?, "wrong key accepted");
+        let mut stale = spec.clone();
+        stale.identity.generation = "generation-2".into();
+        ensure!(!shell_receipt::verify(&stale)?, "stale generation accepted");
+    }
+    Ok(())
+}

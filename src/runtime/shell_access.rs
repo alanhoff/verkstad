@@ -106,7 +106,15 @@ async fn serve_impl(
     };
     #[cfg(test)]
     if _test_arm {
-        return test_relay(stream, store, session, &mut output, &mut input).await;
+        return test_relay(
+            stream,
+            store,
+            session,
+            &workspace.private,
+            &mut output,
+            &mut input,
+        )
+        .await;
     }
     // No ARM can be sent until authenticated restart receipts and relay exist.
     probe(&mut output, &mut input).await?;
@@ -163,6 +171,7 @@ async fn test_relay<S, W>(
     stream: &mut UnixStream,
     store: &Store,
     session: Uuid,
+    private: &Path,
     output: &mut S,
     input: &mut W,
 ) -> Result<()>
@@ -191,13 +200,24 @@ where
         value["event"] == "hello" && value["version"] == 1,
         "invalid helper version"
     );
-    store.transaction(move |db| {
-        let changed = db.execute("UPDATE shell_sessions SET arm_intent=1 WHERE id=? AND phase='started_unarmed' AND exec_id IS NOT NULL AND EXISTS (SELECT 1 FROM attempts WHERE attempts.id=shell_sessions.attempt_id AND attempts.state='running' AND attempts.docker_id=shell_sessions.container_id)", [session.to_string()])?;
-        ensure!(changed == 1, "shell session no longer eligible for ARM"); Ok(())
+    use std::os::unix::fs::DirBuilderExt;
+    let directory = private.join("shell-receipts");
+    match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    let directory = directory.canonicalize()?;
+    let mut secret = [0u8; 32];
+    openssl::rand::rand_bytes(&mut secret)?;
+    let spec = store.transaction(move |db| {
+        let row: (String,String,String,String) = db.query_row("SELECT attempt_id,container_id,start_generation,exec_id FROM shell_sessions WHERE id=? AND phase='started_unarmed' AND exec_id IS NOT NULL AND EXISTS (SELECT 1 FROM attempts WHERE attempts.id=shell_sessions.attempt_id AND attempts.state='running' AND attempts.docker_id=shell_sessions.container_id)",[session.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        db.execute("UPDATE shell_sessions SET arm_intent=1 WHERE id=? AND arm_intent=0", [session.to_string()])?;
+        db.execute("INSERT INTO shell_receipt_keys(session_id,secret) VALUES(?,?)", rusqlite::params![session.to_string(),secret.as_slice()])?;
+        Ok(crate::runtime::shell_receipt::Spec { identity:crate::runtime::shell_receipt::Identity { session,attempt:row.0.parse()?,container:row.1,generation:row.2,exec:row.3 }, key:hex::encode(secret), directory:directory.to_string_lossy().into_owned() })
     }).await?;
-    input
-        .write_all(b"{\"type\":\"arm\",\"rows\":12,\"columns\":40}\n")
-        .await?;
+    let arm = serde_json::json!({"type":"arm","rows":12,"columns":40,"receipt":spec});
+    input.write_all(format!("{arm}\n").as_bytes()).await?;
     relay_frames(stream, output, input, pending).await?;
     Ok(())
 }

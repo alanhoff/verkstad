@@ -10,11 +10,17 @@ use std::{
     io::{self, BufRead, Read, Write},
     os::unix::process::CommandExt,
     process::{Command, Stdio},
-    sync::mpsc::{self, SyncSender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, SyncSender},
+    },
     thread,
     time::Duration,
 };
-use verkstad::runtime::shell_reaper::{become_subreaper, drain_children};
+use verkstad::runtime::{
+    shell_reaper::{become_subreaper, drain_children},
+    shell_receipt,
+};
 
 const MAX_FRAME: u64 = 32 * 1024;
 const LEASE: Duration = Duration::from_secs(10);
@@ -22,10 +28,22 @@ const CHALLENGE: Duration = Duration::from_secs(2);
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Frame {
-    Arm { rows: u16, columns: u16 },
-    Input { data: String },
-    Resize { rows: u16, columns: u16 },
-    Ack { id: u64 },
+    Arm {
+        rows: u16,
+        columns: u16,
+        #[serde(default)]
+        receipt: Option<shell_receipt::Spec>,
+    },
+    Input {
+        data: String,
+    },
+    Resize {
+        rows: u16,
+        columns: u16,
+    },
+    Ack {
+        id: u64,
+    },
     Close,
 }
 fn now() -> Duration {
@@ -90,9 +108,33 @@ fn transport() -> Result<bool> {
         rustix::process::pidfd_open(inner_pid, rustix::process::PidfdFlags::empty())?;
     let mut to_inner = child.stdin.take().context("inner stdin")?;
     let from_inner = child.stdout.take().context("inner stdout")?;
+    let receipt: Arc<Mutex<Option<shell_receipt::Spec>>> = Arc::new(Mutex::new(None));
+    let input_receipt = receipt.clone();
     let (lost_tx, lost_rx) = mpsc::sync_channel::<()>(1);
     thread::spawn(move || {
-        let _ = io::copy(&mut io::stdin().lock(), &mut to_inner);
+        let mut source = io::BufReader::new(io::stdin().lock());
+        loop {
+            let mut line = Vec::new();
+            let result = (&mut source)
+                .take(MAX_FRAME + 1)
+                .read_until(b'\n', &mut line);
+            if !matches!(result, Ok(n) if n > 0 && n as u64 <= MAX_FRAME)
+                || line.last() != Some(&b'\n')
+            {
+                break;
+            }
+            if let Ok(Frame::Arm {
+                receipt: Some(spec),
+                ..
+            }) = serde_json::from_slice::<Frame>(&line)
+                && let Ok(mut saved) = input_receipt.lock()
+            {
+                *saved = Some(spec);
+            }
+            if to_inner.write_all(&line).is_err() {
+                break;
+            }
+        }
         drop(to_inner);
         let _ = lost_tx.send(());
     });
@@ -161,6 +203,13 @@ fn transport() -> Result<bool> {
         thread::sleep(Duration::from_millis(20));
     };
     drain_children(Duration::from_secs(5))?;
+    if let Some(spec) = receipt
+        .lock()
+        .map_err(|_| anyhow::anyhow!("receipt state unavailable"))?
+        .as_ref()
+    {
+        shell_receipt::publish(spec)?;
+    }
     reader
         .join()
         .map_err(|_| anyhow::anyhow!("inner output reader panicked"))?;
@@ -217,10 +266,14 @@ fn inner() -> Result<bool> {
     });
     emit(&out_tx, json!({"event":"hello","version":1}))?;
     let deadline = now() + LEASE;
-    let (rows, columns) = loop {
+    let (rows, columns, receipt) = loop {
         ensure!(now() < deadline, "arm deadline expired");
         match in_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(Some(Frame::Arm { rows, columns })) => break (rows, columns),
+            Ok(Some(Frame::Arm {
+                rows,
+                columns,
+                receipt,
+            })) => break (rows, columns, receipt),
             Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => bail!("expected arm"),
             Err(mpsc::RecvTimeoutError::Timeout) => (),
         }
@@ -245,6 +298,9 @@ fn inner() -> Result<bool> {
     drop(master);
     let cleanup = drain_children(Duration::from_secs(5));
     if cleanup.is_ok() {
+        if let Some(spec) = &receipt {
+            shell_receipt::publish(spec)?;
+        }
         let _ = emit(&out_tx, json!({"event":"drained"}));
     }
     // Give the bounded writer a chance to publish the receipt before exiting.

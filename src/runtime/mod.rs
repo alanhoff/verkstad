@@ -19,3 +19,5 @@ pub mod shell_reaper;
 pub mod shell_access;
 
 pub(crate) mod shell_recovery;
+
+pub mod shell_receipt;

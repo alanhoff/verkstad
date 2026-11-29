@@ -1738,6 +1738,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "openssl",
  "reqwest",
  "rusqlite",
  "rustix",

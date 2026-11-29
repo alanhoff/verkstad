@@ -50,6 +50,8 @@ async fn supervise(
     let mut ticker = interval(Duration::from_secs(cfg.main.runtime.scheduler_tick_seconds));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut reconnect = Instant::now();
+    crate::runtime::shell_recovery::reconcile_receipts(store, &cfg.main.storage.workspace_root)
+        .await?;
     let mut shell_recovery = interval(Duration::from_secs(30));
     shell_recovery.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -97,7 +99,10 @@ async fn supervise(
                 coord = connect(store,&cfg,env).await?;
                 reconnect=Instant::now()+Duration::from_secs(cfg.main.transport.backoff_initial_seconds);
             }
-            _=shell_recovery.tick(), if coord.is_some()=>{
+            _=shell_recovery.tick()=>{
+                if let Err(error) = crate::runtime::shell_recovery::reconcile_receipts(store, &cfg.main.storage.workspace_root).await {
+                    eprintln!("{}", json!({"event":"shell_receipt_error", "error":env.redact(&format!("{error:#}"))}));
+                }
                 if let Some(c) = &coord
                     && let Err(error) = crate::runtime::shell_recovery::reconcile(&c.engine, &c.store, c.installation).await
                 {

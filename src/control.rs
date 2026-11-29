@@ -753,6 +753,14 @@ mod stream_tests {
         let _ = sentinel.wait();
         server.await??;
         store.close().await?;
+        let reopened = Store::open(&cfg.main.storage.database, &root).await?;
+        crate::runtime::shell_recovery::reconcile_receipts(&reopened, &root).await?;
+        let verified: bool = reopened.call(move |db| Ok(db.query_row("SELECT k.verified_at_ms IS NOT NULL FROM shell_receipt_keys k JOIN shell_sessions s ON s.id=k.session_id WHERE s.attempt_id=?", [attempt.to_string()], |r| r.get(0))?)).await?;
+        ensure!(
+            verified,
+            "real helper receipt was not recovered from the journal"
+        );
+        reopened.close().await?;
         Ok(())
     }
 
