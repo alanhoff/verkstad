@@ -470,12 +470,21 @@ impl Drop for Socket {
     }
 }
 
-async fn read_line(reader: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
+async fn read_line(mut reader: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
+    // Do not buffer past the newline: streaming commands reuse this connection.
     let mut data = Vec::new();
-    BufReader::new(reader.take(65537))
-        .read_until(b'\n', &mut data)
-        .await?;
-    ensure!(data.len() <= 65536, "control message exceeds 64 KiB");
+    let mut byte = [0u8; 1];
+    loop {
+        let n = reader.read(&mut byte).await?;
+        if n == 0 {
+            break;
+        }
+        data.push(byte[0]);
+        ensure!(data.len() <= 65536, "control message exceeds 64 KiB");
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
     Ok(data)
 }
 
@@ -643,8 +652,10 @@ mod stream_tests {
                             let mut header = [0u8; 8];
                             header[0] = 1;
                             header[4..].copy_from_slice(&(n as u32).to_be_bytes());
-                            if write.write_all(&header).await.is_err()
-                                || write.write_all(&data[..n]).await.is_err()
+                            if write.write_all(&header[..3]).await.is_err()
+                                || write.write_all(&header[3..]).await.is_err()
+                                || write.write_all(&data[..n / 2]).await.is_err()
+                                || write.write_all(&data[n / 2..n]).await.is_err()
                             {
                                 break;
                             }
@@ -680,10 +691,17 @@ mod stream_tests {
             )
             .await
         });
+        let data = STANDARD.encode(b"printf ROUNDTRIP_%s OK\n");
+        let frame = format!("{}\n", serde_json::json!({"type":"input","data":data}));
+        let mut first = serde_json::to_vec(&Request::TestShell { attempt })?;
+        first.push(b'\n');
+        first.extend_from_slice(&frame.as_bytes()[..frame.len() / 2]);
+        // The first viewer frame is coalesced with the request, then fragmented.
+        viewer.write_all(&first).await?;
+        tokio::task::yield_now().await;
         viewer
-            .write_all(&serde_json::to_vec(&Request::TestShell { attempt })?)
+            .write_all(&frame.as_bytes()[frame.len() / 2..])
             .await?;
-        viewer.write_all(b"\n").await?;
         let mut viewer = BufReader::new(viewer);
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
@@ -703,11 +721,6 @@ mod stream_tests {
             Ok::<_, anyhow::Error>(())
         })
         .await??;
-        let data = STANDARD.encode(b"printf ROUNDTRIP_%s OK\n");
-        viewer
-            .get_mut()
-            .write_all(format!("{}\n", serde_json::json!({"type":"input","data":data})).as_bytes())
-            .await?;
         let mut text = Vec::new();
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {

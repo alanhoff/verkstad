@@ -171,7 +171,6 @@ where
         + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let mut pending = Vec::new();
     let hello = loop {
         let frame = output
@@ -199,37 +198,95 @@ where
     input
         .write_all(b"{\"type\":\"arm\",\"rows\":12,\"columns\":40}\n")
         .await?;
-    let (read, mut viewer) = stream.split();
-    // Test frames are small and only the original viewer can send renewals.
-    let mut client = BufReader::new(read);
+    relay_frames(stream, output, input, pending).await?;
+    Ok(())
+}
+
+/// Relay bounded line frames while the original viewer is connected. This does
+/// not arm a helper or establish cleanup; callers must provide those guarantees.
+#[doc(hidden)]
+pub async fn relay_frames<S, W>(
+    stream: &mut UnixStream,
+    output: &mut S,
+    input: &mut W,
+    mut helper: Vec<u8>,
+) -> Result<()>
+where
+    S: futures_util::stream::Stream<Item = std::result::Result<LogOutput, bollard::errors::Error>>
+        + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use base64::Engine as _;
+    use tokio::io::AsyncReadExt;
+    const LIMIT: usize = 32768;
+    ensure!(helper.len() <= LIMIT, "initial helper frame too large");
+    let (mut client, mut viewer) = stream.split();
+    let mut viewer_pending = Vec::new();
+    let mut read_buf = [0u8; 4096];
     loop {
+        // Decoder state is owned outside select, so a cancelled read cannot
+        // discard a partially received line.
+        while let Some(n) = helper.iter().position(|b| *b == b'\n') {
+            let frame: Vec<u8> = helper.drain(..=n).collect();
+            let event: serde_json::Value = serde_json::from_slice(&frame)?;
+            if event["event"] == "challenge" {
+                let id = event["id"].as_u64().context("invalid lease challenge")?;
+                let ack = serde_json::json!({"type":"ack", "id":id});
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    input.write_all(format!("{ack}\n").as_bytes()),
+                )
+                .await
+                .context("helper write timed out")??;
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), viewer.write_all(&frame))
+                    .await
+                    .context("viewer write timed out")??;
+            }
+        }
         tokio::select! {
-            frame = output.try_next() => {
-                let Some(LogOutput::StdOut { message }) = frame? else { break };
-                pending.extend_from_slice(&message);
-                ensure!(pending.len() <= 32768, "helper frame too large");
-                while let Some(n) = pending.iter().position(|b| *b == b'\n') {
-                    let frame: Vec<u8> = pending.drain(..=n).collect();
-                    let event: serde_json::Value = serde_json::from_slice(&frame)?;
-                    if event["event"] == "challenge" {
-                        let ack = serde_json::json!({"type":"ack", "id":event["id"]});
-                        input.write_all(format!("{ack}\n").as_bytes()).await?;
-                    } else {
-                        viewer.write_all(&frame).await?;
+            biased;
+            result = client.read(&mut read_buf) => {
+                let n = result?;
+                if n == 0 { tokio::time::timeout(Duration::from_secs(5),input.shutdown()).await.context("helper shutdown timed out")??; return Ok(()); }
+                for &byte in &read_buf[..n] {
+                    viewer_pending.push(byte);
+                    ensure!(viewer_pending.len() <= LIMIT, "viewer frame too large");
+                    if byte == b'\n' {
+                        let value: serde_json::Value = serde_json::from_slice(&viewer_pending)?;
+                        match value["type"].as_str() {
+                            Some("input") => { let data = value["data"].as_str().context("missing input data")?; let bytes = base64::engine::general_purpose::STANDARD.decode(data)?; ensure!(bytes.len() <= 16384, "shell input too large"); }
+                            Some("resize") => { for name in ["rows", "columns"] { let n = value[name].as_u64().context("invalid terminal size")?; ensure!(n > 0 && n <= u16::MAX as u64, "invalid terminal size"); } }
+                            Some("close") => (),
+                            _ => bail!("unsupported viewer frame"),
+                        }
+                        tokio::time::timeout(Duration::from_secs(5), input.write_all(&viewer_pending)).await.context("helper write timed out")??;
+                        viewer_pending.clear();
                     }
                 }
             }
-            frame = async { let mut frame = Vec::new(); let n = (&mut client).take(32769).read_until(b'\n', &mut frame).await?; Ok::<_,std::io::Error>((n,frame)) } => {
-                let (n, frame) = frame?;
-                if n == 0 { input.shutdown().await?; break; }
-                ensure!(n <= 32768 && frame.last() == Some(&b'\n'), "invalid viewer frame");
-                let value: serde_json::Value = serde_json::from_slice(&frame)?;
-                ensure!(value["type"] == "input", "unsupported viewer frame");
-                input.write_all(&frame).await?;
+            frame = output.try_next() => {
+                let Some(LogOutput::StdOut { message }) = frame? else { return Ok(()) };
+                for &byte in message.iter() {
+                    helper.push(byte);
+                    ensure!(helper.len() <= LIMIT, "helper frame too large");
+                    // Stop at each complete line so coalesced lines cannot
+                    // inflate the bounded decoder buffer.
+                    if byte == b'\n' {
+                        let frame = std::mem::take(&mut helper);
+                        let event: serde_json::Value = serde_json::from_slice(&frame)?;
+                        if event["event"] == "challenge" {
+                            let id = event["id"].as_u64().context("invalid lease challenge")?;
+                            let ack = serde_json::json!({"type":"ack", "id":id});
+                            tokio::time::timeout(Duration::from_secs(5),input.write_all(format!("{ack}\n").as_bytes())).await.context("helper write timed out")??;
+                        } else {
+                            tokio::time::timeout(Duration::from_secs(5),viewer.write_all(&frame)).await.context("viewer write timed out")??;
+                        }
+                    }
+                }
             }
         }
     }
-    Ok(())
 }
 
 /// Checks an unarmed helper handshake and closes input without granting a lease.
@@ -319,6 +376,31 @@ fn validate_inspection(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn stalled_viewer_stops_relay_with_bounded_write() -> Result<()> {
+        let (mut server, _viewer) = UnixStream::pair()?;
+        let payload = format!(
+            "{}\n",
+            serde_json::json!({"event":"output", "data":"x".repeat(24000)})
+        );
+        let frames = std::iter::repeat_with(|| {
+            Ok(LogOutput::StdOut {
+                message: payload.as_bytes().to_vec().into(),
+            })
+        })
+        .take(100);
+        let mut output = futures_util::stream::iter(frames);
+        let mut input = tokio::io::sink();
+        let error = tokio::time::timeout(
+            Duration::from_secs(8),
+            relay_frames(&mut server, &mut output, &mut input, Vec::new()),
+        )
+        .await?
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("viewer write timed out"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn journal_persists_identity_before_exec_and_leaves_uncertain_start_unconfirmed()
