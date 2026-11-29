@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     observability::record_event,
-    runtime::{coordinator::Coordinator, engine::ISSUE_LABEL},
+    runtime::{coordinator::Coordinator, engine::ISSUE_LABEL, sandbox},
 };
 use rusqlite::Transaction;
 use std::os::unix::fs::MetadataExt;
@@ -34,6 +34,10 @@ fn eligibility(db: &Connection, id: Uuid) -> Result<(i64, PathBuf)> {
         (
             "pending job cleanup",
             "job_cleanup j JOIN attempts a ON a.id=j.attempt_id WHERE a.issue_id=? AND j.cleaned_at_ms IS NULL",
+        ),
+        (
+            "pending sandbox setup",
+            "sandbox_steps WHERE issue_id=? AND cleaned=0",
         ),
         (
             "unreconciled engine inventory",
@@ -152,7 +156,7 @@ pub async fn cleanup(
             .any(|c| c.labels.get(ISSUE_LABEL) == Some(&id_str)),
         "issue {id} still owns a Docker container"
     );
-    let result = perform(&coord.store, cfg, id, now).await;
+    let result = perform(coord, cfg, id, now).await;
     if let Err(error) = &result {
         let mut message = json!(format!("{error:#}"));
         env.redact_document(&mut message, cfg);
@@ -166,18 +170,15 @@ pub async fn cleanup(
     result
 }
 
-pub(super) async fn perform(
-    store: &Store,
-    cfg: &LoadedConfig,
-    id: Uuid,
-    now: i64,
-) -> Result<Value> {
+async fn perform(coord: &Coordinator, cfg: &LoadedConfig, id: Uuid, now: i64) -> Result<Value> {
+    let store = &coord.store;
     let root = cfg.main.storage.workspace_root.clone();
     let path = root.clone();
     let (generation, done) = store
         .transaction(move |tx| start(tx, id, &path, now))
         .await?;
     if !done {
+        sandbox::cleanup_issue(coord, id).await?;
         let issue = id.to_string();
         let attempts: Vec<String> = store
             .call(move |db| {
@@ -190,7 +191,7 @@ pub(super) async fn perform(
         let public = PathBuf::from(id.to_string());
         let private = Path::new(".verkstad-private").join(&public);
         let mounts = mount_points()?;
-        for key in ["state", "jobs", "home"] {
+        for key in ["state", "jobs", "home", "sandbox"] {
             remove_directory(&root, &private.join(key), &mounts)?;
         }
         remove_directory(&root, &public.join("state"), &mounts)?;

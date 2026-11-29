@@ -9,6 +9,16 @@
     "orchestrator": {
       "type": "string"
     },
+    "sandbox": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Sandbox"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "source": {
       "$ref": "#/$defs/WorkflowSource"
     }
@@ -830,6 +840,59 @@
         }
       ]
     },
+    "Sandbox": {
+      "type": "object",
+      "properties": {
+        "config": {
+          "$ref": "#/$defs/SandboxConfig"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "config"
+      ]
+    },
+    "SandboxConfig": {
+      "type": "object",
+      "properties": {
+        "setup": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SetupScript"
+          }
+        },
+        "volumes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkflowVolume"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "SetupScript": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "run_as": {
+          "$ref": "#/$defs/SetupUser",
+          "default": "user"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file"
+      ]
+    },
+    "SetupUser": {
+      "type": "string",
+      "enum": [
+        "user",
+        "root"
+      ]
+    },
     "Statuses": {
       "type": "object",
       "properties": {
@@ -978,6 +1041,35 @@
           "required": [
             "type",
             "config"
+          ]
+        }
+      ]
+    },
+    "WorkflowVolume": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "read_only": {
+              "type": "boolean",
+              "default": true
+            },
+            "source": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "bind"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "source",
+            "target"
           ]
         }
       ]

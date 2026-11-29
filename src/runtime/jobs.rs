@@ -2,10 +2,12 @@
 mod cleanup;
 pub use cleanup::recover_cleanup;
 mod finish;
+pub(super) use finish::retain;
 pub use finish::{finish, interrupt, recover_local_failures, stop_due};
 
 use super::coordinator::Coordinator;
 use super::engine::{JobSpec, ProviderImage};
+use super::sandbox;
 use super::workspace::{PreparedWorkspace, Workspace};
 use crate::config::{Environment, LoadedConfig, Profile, ProfileAuth, Provider};
 use crate::domain::{IssueSnapshot, sha256};
@@ -167,7 +169,7 @@ fn configured_environment(
     Ok(vars)
 }
 
-fn redacted(env: &Environment, cfg: &LoadedConfig, text: &str) -> String {
+pub(super) fn redacted(env: &Environment, cfg: &LoadedConfig, text: &str) -> String {
     let mut value = Value::String(text.into());
     env.redact_document(&mut value, cfg);
     value.as_str().unwrap_or_default().to_owned()
@@ -296,7 +298,7 @@ async fn materialize(
     a: &Attempt,
     ws: &Workspace,
     now: i64,
-) -> Result<(Launch, PreparedWorkspace)> {
+) -> Result<Option<(Launch, PreparedWorkspace)>> {
     let profile = cfg
         .main
         .profiles
@@ -304,6 +306,7 @@ async fn materialize(
         .context("bound profile is missing")?;
     let job: Uuid = a.id.parse()?;
     if let Some(run) = load(&coord.store, &a.id).await? {
+        cleanup::track(&coord.store, a, profile.provider).await?;
         let workspace = ws.prepare(
             pinned,
             &a.agent_id,
@@ -316,10 +319,27 @@ async fn materialize(
             run.persistent_home == workspace.persistent_home,
             "persisted issue home mounts are unavailable"
         );
-        return Ok((run, workspace));
+        return Ok(Some((run, workspace)));
     }
-    let image = coord.engine.provider_image(&profile.image).await?;
-    create_launch(&coord.store, (cfg, pinned), env, a, ws, now, image).await
+    let scripts = pinned.workflows[&a.workflow_id]
+        .sandbox
+        .as_ref()
+        .map(|sandbox| sandbox.config.setup.as_slice())
+        .unwrap_or_default();
+    let image = if scripts.is_empty() {
+        coord.engine.provider_image(&profile.image).await?
+    } else {
+        let Some(image) =
+            sandbox::prepare(coord, (cfg, pinned), env, (a, ws), profile, scripts, now).await?
+        else {
+            return Ok(None);
+        };
+        image
+    };
+    cleanup::track(&coord.store, a, profile.provider).await?;
+    Ok(Some(
+        create_launch(&coord.store, (cfg, pinned), env, a, ws, now, image).await?,
+    ))
 }
 
 async fn create_launch(
@@ -434,6 +454,13 @@ async fn gateway_token(store: &Store, attempt: &str) -> Result<String> {
         .context("launch record lacks its gateway token")
 }
 
+pub(super) fn resource_limits(profile: &Profile) -> Result<(i64, i64)> {
+    let memory = i64::try_from(profile.resources.memory_mb)?
+        .checked_mul(1024 * 1024)
+        .context("memory limit overflow")?;
+    Ok((memory, (profile.resources.cpus * 1e9) as i64))
+}
+
 async fn launch_bound(
     coord: &Coordinator,
     cfg: &LoadedConfig,
@@ -452,8 +479,15 @@ async fn launch_bound(
         .profiles
         .get(&a.profile_id)
         .context("missing provider profile")?;
-    cleanup::track(&coord.store, a, profile.provider).await?;
-    let (run, mut prepared) = materialize(coord, cfg, pinned, env, a, &ws, now).await?;
+    let Some((run, mut prepared)) = materialize(coord, cfg, pinned, env, a, &ws, now).await? else {
+        return Ok(());
+    };
+    let workflow_mounts = if let Some(sandbox) = &pinned.workflows[&a.workflow_id].sandbox {
+        sandbox.config.validate_volumes(&cfg.main, env.file())?;
+        sandbox.config.volumes.clone()
+    } else {
+        Vec::new()
+    };
     let token = gateway_token(&coord.store, &a.id).await?;
     ws.stage(&mut prepared, &run.prompt, &gitconfig(cfg, env, &token)?)?;
     let mut environment = configured_environment(profile, env, prepared.environment)?;
@@ -463,20 +497,18 @@ async fn launch_bound(
         format!("/workspace/jobs/{}/gitconfig", a.id),
     );
     let metadata = std::fs::metadata(&ws.root)?;
+    let (memory_bytes, nano_cpus) = resource_limits(profile)?;
     let job = JobSpec {
         workspace: ws.root,
         image: run.image_digest,
         argv: run.argv,
         env: environment,
         user: format!("{}:{}", metadata.uid(), metadata.gid()),
-        memory_bytes: Some(
-            i64::try_from(profile.resources.memory_mb)?
-                .checked_mul(1024 * 1024)
-                .context("memory limit overflow")?,
-        ),
-        nano_cpus: Some((profile.resources.cpus * 1e9) as i64),
+        memory_bytes: Some(memory_bytes),
+        nano_cpus: Some(nano_cpus),
         network_disabled: false,
         extra_mounts: prepared.mounts,
+        workflow_mounts,
     };
     coord.ensure_started(a, &job, now).await
 }
@@ -491,7 +523,14 @@ pub async fn launch(
     if !cfg.workflows.contains_key(&a.workflow_id)
         || !admission::launch_still_valid(&coord.store, &a.id).await?
     {
-        coord.discard_unstarted(a, now).await?;
+        interrupt(
+            coord,
+            cfg,
+            a,
+            "workflow disabled or turn no longer valid",
+            now,
+        )
+        .await?;
         return recover_cleanup(coord, cfg).await;
     }
     let bound = if a.config_revision == cfg.hash {
@@ -501,6 +540,9 @@ pub async fn launch(
     };
     let pinned = bound.as_ref().unwrap_or(cfg);
     if let Err(error) = launch_bound(coord, cfg, pinned, env, a, now).await {
+        if sandbox::needs_recovery(coord, a).await? {
+            return Err(error);
+        }
         let existing = coord
             .engine
             .inspect(&coord.identity(a)?, a.docker_id.as_deref())
@@ -509,6 +551,7 @@ pub async fn launch(
             return Err(error);
         }
         let message = redacted(env, cfg, &format!("prepare or launch provider: {error:#}"));
+        sandbox::interrupt(coord, cfg, a, &message).await?;
         admission::confirm_exit(
             &coord.store,
             &a.id,

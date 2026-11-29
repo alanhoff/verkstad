@@ -1,10 +1,15 @@
 use anyhow::{Context, Result, anyhow};
-use std::{collections::BTreeMap, env, path::Path};
+use std::{
+    collections::BTreeMap,
+    env,
+    path::{Path, PathBuf},
+};
 
 /// Keep resolved values out of configuration serialization and Debug output.
 #[derive(Clone)]
 pub struct Environment {
     values: BTreeMap<String, String>,
+    file: Option<PathBuf>,
 }
 
 impl Environment {
@@ -13,6 +18,7 @@ impl Environment {
             values: env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
                 .collect(),
+            file: None,
         }
     }
 
@@ -25,12 +31,16 @@ impl Environment {
     }
 
     fn load_path(path: &Path, allow_missing: bool) -> Result<Self> {
-        let rows = match dotenvy::from_path_iter(path) {
-            Err(error) if allow_missing && error.not_found() => return Ok(Self::process()),
+        let resolved = match path.canonicalize() {
+            Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::process());
+            }
             result => {
                 result.with_context(|| format!("open environment file {}", path.display()))?
             }
         };
+        let rows = dotenvy::from_path_iter(&resolved)
+            .with_context(|| format!("open environment file {}", path.display()))?;
         let mut values = BTreeMap::new();
         for row in rows {
             // The dotenv parser error may contain the offending line and its value.
@@ -39,7 +49,14 @@ impl Environment {
             values.insert(key, value);
         }
         values.extend(Self::process().values);
-        Ok(Self { values })
+        Ok(Self {
+            values,
+            file: Some(resolved),
+        })
+    }
+
+    pub(crate) fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {

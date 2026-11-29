@@ -52,6 +52,12 @@ pub(super) fn config(
             .source
             .validate()
             .with_context(|| format!("workflow {id} source"))?;
+        if let Some(sandbox) = &workflow.sandbox {
+            sandbox
+                .config
+                .validate_volumes(main, None)
+                .with_context(|| format!("workflow {id} sandbox volumes"))?;
+        }
     }
     for (id, role) in roles {
         identifier(id).context("role ID")?;

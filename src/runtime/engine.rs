@@ -1,5 +1,9 @@
 //! Docker observations and mutations for a single local daemon.
+mod sandbox;
+pub(super) use sandbox::SetupSpec;
+
 use super::workspace::JobMount;
+use crate::config::WorkflowVolume;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
@@ -18,7 +22,7 @@ use bollard::{
     },
     query_parameters::{
         CreateContainerOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
-        StopContainerOptionsBuilder,
+        RemoveContainerOptionsBuilder, StopContainerOptionsBuilder,
     },
 };
 use futures_util::TryStreamExt;
@@ -168,6 +172,38 @@ fn bind(source: &Path, target: &str, read_only: bool) -> Result<Mount> {
     })
 }
 
+fn validate_image(image: &str) -> Result<()> {
+    let digest = image
+        .strip_prefix("sha256:")
+        .context("container requires a resolved image ID")?;
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid container image digest"
+    );
+    Ok(())
+}
+
+fn host_config(mounts: Vec<Mount>, memory: Option<i64>, nano_cpus: Option<i64>) -> HostConfig {
+    HostConfig {
+        mounts: Some(mounts),
+        log_config: Some(HostConfigLogConfig {
+            typ: Some("json-file".into()),
+            ..Default::default()
+        }),
+        init: Some(true),
+        auto_remove: Some(false),
+        restart_policy: Some(RestartPolicy {
+            name: Some(RestartPolicyNameEnum::NO),
+            ..Default::default()
+        }),
+        cap_drop: Some(vec!["ALL".into()]),
+        security_opt: Some(vec!["no-new-privileges:true".into()]),
+        memory,
+        nano_cpus,
+        ..Default::default()
+    }
+}
+
 // Contains resolved environment values. Never serialize this type or derive Debug.
 pub struct JobSpec {
     pub workspace: PathBuf,
@@ -179,11 +215,12 @@ pub struct JobSpec {
     pub nano_cpus: Option<i64>,
     pub network_disabled: bool,
     pub extra_mounts: Vec<JobMount>,
+    pub workflow_mounts: Vec<WorkflowVolume>,
 }
 
 impl JobSpec {
     fn fingerprint(&self) -> Result<String> {
-        let encoded = serde_json::to_vec(&(
+        let standard = (
             &self.workspace,
             &self.image,
             &self.argv,
@@ -193,7 +230,13 @@ impl JobSpec {
             self.nano_cpus,
             self.network_disabled,
             &self.extra_mounts,
-        ))?;
+        );
+        // Keep the fingerprints of existing in-flight turns valid after upgrade.
+        let encoded = if self.workflow_mounts.is_empty() {
+            serde_json::to_vec(&standard)?
+        } else {
+            serde_json::to_vec(&(standard, &self.workflow_mounts))?
+        };
         Ok(crate::domain::sha256(&encoded))
     }
 
@@ -204,14 +247,7 @@ impl JobSpec {
     }
 
     fn create_body(&self, identity: &Identity) -> Result<ContainerCreateBody> {
-        let image_hash = self
-            .image
-            .strip_prefix("sha256:")
-            .context("job requires a resolved image ID")?;
-        ensure!(
-            image_hash.len() == 64 && image_hash.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid job image digest"
-        );
+        validate_image(&self.image)?;
         let workspace = self
             .workspace
             .canonicalize()
@@ -274,28 +310,24 @@ impl JobSpec {
         } else {
             (self.argv[0].clone(), self.argv[1..].to_vec())
         };
-        let host_config = HostConfig {
-            mounts: Some(mounts),
-            log_config: Some(HostConfigLogConfig {
-                typ: Some("json-file".into()),
-                ..Default::default()
-            }),
-            init: Some(true),
-            auto_remove: Some(false),
-            restart_policy: Some(RestartPolicy {
-                name: Some(RestartPolicyNameEnum::NO),
-                ..Default::default()
-            }),
-            cap_drop: Some(vec!["ALL".into()]),
-            security_opt: Some(vec!["no-new-privileges:true".into()]),
-            memory: self.memory_bytes,
-            nano_cpus: self.nano_cpus,
-            network_mode: self.network_disabled.then(|| "none".into()),
-            // Native Linux engines resolve this name only with the mapping. Docker Desktop has it already.
-            extra_hosts: (!self.network_disabled)
-                .then(|| vec!["host.docker.internal:host-gateway".into()]),
-            ..Default::default()
-        };
+        destinations.insert("/workspace");
+        for WorkflowVolume::Bind {
+            source,
+            target,
+            read_only,
+        } in &self.workflow_mounts
+        {
+            ensure!(
+                destinations.insert(target),
+                "duplicate job mount target {target}"
+            );
+            mounts.push(bind(source, target, *read_only)?);
+        }
+        let mut host_config = host_config(mounts, self.memory_bytes, self.nano_cpus);
+        host_config.network_mode = self.network_disabled.then(|| "none".into());
+        // Native Linux engines resolve this name only with the mapping.
+        host_config.extra_hosts =
+            (!self.network_disabled).then(|| vec!["host.docker.internal:host-gateway".into()]);
         Ok(ContainerCreateBody {
             image: Some(self.image.clone()),
             user: Some(self.user.clone()),
@@ -452,8 +484,26 @@ impl Engine {
     }
 
     pub async fn ensure_created(&self, identity: &Identity, spec: &JobSpec) -> Result<Container> {
+        self.ensure_container(identity, spec.create_body(identity)?)
+            .await
+    }
+
+    async fn ensure_container(
+        &self,
+        identity: &Identity,
+        body: ContainerCreateBody,
+    ) -> Result<Container> {
         let _guard = self.lifecycle.lock().await;
-        let body = spec.create_body(identity)?;
+        let image = body
+            .image
+            .clone()
+            .context("managed container lacks an image")?;
+        let fingerprint = body
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(SPEC_LABEL))
+            .cloned()
+            .context("managed container lacks a job fingerprint")?;
         let container = if let Some(existing) = self.inspect(identity, None).await? {
             existing
         } else {
@@ -472,9 +522,8 @@ impl Engine {
             }
         };
         ensure!(
-            container.image_id == spec.image
-                && container.labels.get(SPEC_LABEL) == Some(&spec.fingerprint()?),
-            "existing container differs from the persisted job specification"
+            container.image_id == image && container.labels.get(SPEC_LABEL) == Some(&fingerprint),
+            "existing container differs from the recorded launch specification"
         );
         Ok(container)
     }
@@ -549,14 +598,20 @@ impl Engine {
     }
 
     pub async fn remove_created(&self, identity: &Identity, id: &str) -> Result<()> {
-        self.remove(identity, id, true).await
+        self.remove(identity, id, true, false).await
     }
 
     pub async fn remove_exited(&self, identity: &Identity, id: &str) -> Result<()> {
-        self.remove(identity, id, false).await
+        self.remove(identity, id, false, false).await
     }
 
-    async fn remove(&self, identity: &Identity, id: &str, never_started: bool) -> Result<()> {
+    async fn remove(
+        &self,
+        identity: &Identity,
+        id: &str,
+        never_started: bool,
+        volumes: bool,
+    ) -> Result<()> {
         let _guard = self.lifecycle.lock().await;
         let Some(container) = self.lookup(id).await? else {
             return Ok(());
@@ -575,13 +630,63 @@ impl Engine {
             container.phase
         );
         self.docker
-            .remove_container(id, None)
+            .remove_container(
+                id,
+                Some(RemoveContainerOptionsBuilder::new().v(volumes).build()),
+            )
             .await
             .context("remove managed container")?;
         ensure!(
             self.lookup(id).await?.is_none(),
             "container removal was not confirmed"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_mounts_extend_the_existing_job_fingerprint() -> Result<()> {
+        let mut job = JobSpec {
+            workspace: "/work/issue".into(),
+            image: format!("sha256:{}", "a".repeat(64)),
+            argv: vec!["codex".into()],
+            env: BTreeMap::from([("HOME".into(), "/home/verkstad".into())]),
+            user: "1000:1000".into(),
+            memory_bytes: Some(1024),
+            nano_cpus: Some(1_000_000_000),
+            network_disabled: false,
+            extra_mounts: Vec::new(),
+            workflow_mounts: Vec::new(),
+        };
+        let established = serde_json::to_vec(&(
+            &job.workspace,
+            &job.image,
+            &job.argv,
+            job.env.keys().collect::<Vec<_>>(),
+            &job.user,
+            job.memory_bytes,
+            job.nano_cpus,
+            job.network_disabled,
+            &job.extra_mounts,
+        ))?;
+        let original = job.fingerprint()?;
+        assert_eq!(original, crate::domain::sha256(&established));
+        job.workflow_mounts.push(WorkflowVolume::Bind {
+            source: "/work/shared".into(),
+            target: "/mnt/shared".into(),
+            read_only: true,
+        });
+        let read_only = job.fingerprint()?;
+        assert_ne!(read_only, original);
+        let WorkflowVolume::Bind {
+            read_only: flag, ..
+        } = &mut job.workflow_mounts[0];
+        *flag = false;
+        assert_ne!(job.fingerprint()?, read_only);
         Ok(())
     }
 }

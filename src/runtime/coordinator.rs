@@ -238,6 +238,9 @@ impl Coordinator {
             if seen.contains(&container.id) {
                 continue;
             }
+            if super::sandbox::owns_container(self, &container).await? {
+                continue;
+            }
             // A crash after SQLite acceptance but before Docker removal leaves a known stopped producer.
             let id = container.id.clone();
             let finalized = self.store.call(move |conn| {
