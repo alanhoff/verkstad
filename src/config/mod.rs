@@ -60,8 +60,14 @@ pub struct LoadedConfig {
 
 impl LoadedConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let path =
-            fs::canonicalize(path).with_context(|| format!("open config {}", path.display()))?;
+        let path = fs::canonicalize(path).map_err(|error| {
+            let hint = if error.kind() == io::ErrorKind::NotFound {
+                " (run verkstad init --source SOURCE or select a file with --config PATH)"
+            } else {
+                ""
+            };
+            anyhow::Error::new(error).context(format!("open config {}{hint}", path.display()))
+        })?;
         let base = path.parent().context("config has no directory")?;
         let mut main: Config = read_yaml(&path)?;
         main.storage.database = resolve(base, &main.storage.database)?;
