@@ -593,6 +593,10 @@ impl Cli {
     fn output(&self, message: &str, value: Value) -> Result<()> {
         if self.json {
             println!("{}", serde_json::to_string_pretty(&value)?);
+        } else if !matches!(&self.command, Command::Logs { .. })
+            && let Some(width) = crate::status::terminal_width()
+        {
+            println!("{}", crate::status::wrap(message, width));
         } else {
             println!("{message}");
         }

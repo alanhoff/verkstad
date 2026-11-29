@@ -13,10 +13,37 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    match Cli::parse().execute().await {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = error.exit_code();
+            let width = if error.use_stderr() {
+                verkstad::status::error_terminal_width()
+            } else {
+                verkstad::status::terminal_width()
+            };
+            if let Some(width) = width {
+                let message = verkstad::status::wrap(&error.to_string(), width);
+                if error.use_stderr() {
+                    eprint!("{message}");
+                } else {
+                    print!("{message}");
+                }
+            } else {
+                let _ = error.print();
+            }
+            return ExitCode::from(code as u8);
+        }
+    };
+    match cli.execute().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("verkstad: {error:#}");
+            let message = format!("verkstad: {error:#}");
+            if let Some(width) = verkstad::status::error_terminal_width() {
+                eprintln!("{}", verkstad::status::wrap(&message, width));
+            } else {
+                eprintln!("{message}");
+            }
             ExitCode::FAILURE
         }
     }

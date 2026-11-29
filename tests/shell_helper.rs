@@ -19,7 +19,14 @@ struct Helper {
 }
 impl Helper {
     fn start() -> Result<Self> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_verkstad-shell-helper"))
+        Self::start_with_missing_shell(false)
+    }
+    fn start_with_missing_shell(missing: bool) -> Result<Self> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_verkstad-shell-helper"));
+        if missing {
+            command.env("VERKSTAD_TEST_MISSING_SHELL", "1");
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -82,6 +89,35 @@ impl Helper {
             thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn failed_shell_exec_reports_error_before_readiness() -> Result<()> {
+    let mut helper = Helper::start_with_missing_shell(true)?;
+    helper.send(json!({"type":"arm","rows":12,"columns":40}))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut failure = false;
+    while Instant::now() < deadline {
+        if let Ok(event) = helper.events.recv_timeout(Duration::from_millis(100)) {
+            ensure!(
+                event["event"] != "started",
+                "reported readiness after exec failure"
+            );
+            if event["event"] == "error" {
+                let text = event["message"].as_str().context("missing diagnostic")?;
+                ensure!(
+                    text.contains("/bin/sh") && text.contains("executable shell"),
+                    "{text}"
+                );
+                failure = true;
+                break;
+            }
+        }
+    }
+    ensure!(failure, "missing startup diagnostic");
+    let _ = helper.finish(Duration::from_secs(5))?;
+    Ok(())
 }
 impl Drop for Helper {
     fn drop(&mut self) {

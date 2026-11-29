@@ -87,9 +87,30 @@ fn main() {
     }
 }
 fn pty_child() -> Result<bool> {
-    rustix::process::setsid()?;
-    rustix::process::ioctl_tiocsctty(io::stdin())?;
-    Err(Command::new("/bin/sh").arg("-i").exec().into())
+    // stderr initially carries the startup pipe. Keep a close-on-exec copy,
+    // then attach shell stderr to the PTY before establishing the session.
+    let report = rustix::io::dup(io::stderr())?;
+    rustix::io::fcntl_setfd(&report, rustix::io::FdFlags::CLOEXEC)?;
+    let result = (|| -> Result<()> {
+        rustix::stdio::dup2_stderr(io::stdout())?;
+        rustix::process::setsid()?;
+        rustix::process::ioctl_tiocsctty(io::stdin())?;
+        #[cfg(debug_assertions)]
+        let executable = if std::env::var_os("VERKSTAD_TEST_MISSING_SHELL").is_some() {
+            "/nonexistent-verkstad-shell"
+        } else {
+            "/bin/sh"
+        };
+        #[cfg(not(debug_assertions))]
+        let executable = "/bin/sh";
+        Err(Command::new(executable).arg("-i").exec().into())
+    })();
+    if let Err(error) = result {
+        let mut pipe = std::fs::File::from(report);
+        let _ = writeln!(pipe, "{error:#}");
+        bail!("shell launcher failed");
+    }
+    unreachable!()
 }
 
 // Only this dedicated process may call drain_children: it owns no provider children.
@@ -291,9 +312,11 @@ fn inner() -> Result<bool> {
         .arg("--pty-child")
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
-        .stderr(Stdio::from(slave))
+        .stderr(Stdio::piped())
         .spawn()?;
-    let result = session(&master, &mut child, &in_rx, &out_tx);
+    drop(slave);
+    let startup = child.stderr.take().context("shell startup pipe missing")?;
+    let result = session(&master, &mut child, startup, &in_rx, &out_tx);
     // All paths after spawn terminate only this dedicated helper's descendants.
     drop(master);
     let cleanup = drain_children(Duration::from_secs(5));
@@ -313,6 +336,7 @@ fn inner() -> Result<bool> {
 fn session(
     master: &impl std::os::fd::AsFd,
     child: &mut std::process::Child,
+    startup: std::process::ChildStderr,
     input: &mpsc::Receiver<Option<Frame>>,
     out: &SyncSender<String>,
 ) -> Result<()> {
@@ -344,23 +368,12 @@ fn session(
             }
         }
     });
-    // The child PID stays unreaped while inspected, so it cannot be reused.
-    // Do not claim shell readiness while the intermediate launcher is still alive.
-    use std::os::unix::fs::MetadataExt;
-    let shell = std::fs::metadata("/bin/sh").context("inspect shell executable")?;
-    let launch_deadline = now() + Duration::from_secs(3);
-    loop {
-        ensure!(
-            child.try_wait()?.is_none(),
-            "shell launcher exited before readiness"
+    if let Err(error) = wait_for_exec(child, startup) {
+        let _ = emit(
+            out,
+            json!({"event":"error","message":format!("Could not start /bin/sh: {error:#}. Check that the job image contains an executable shell.")}),
         );
-        if let Ok(exe) = std::fs::metadata(format!("/proc/{}/exe", child.id()))
-            && (exe.dev(), exe.ino()) == (shell.dev(), shell.ino())
-        {
-            break;
-        }
-        ensure!(now() < launch_deadline, "shell exec was not confirmed");
-        thread::sleep(Duration::from_millis(5));
+        return Err(error);
     }
     emit(out, json!({"event":"started"}))?;
     let mut writer = std::fs::File::from(master.as_fd().try_clone_to_owned()?);
@@ -403,6 +416,51 @@ fn session(
             }
             Ok(Some(Frame::Arm { .. })) => bail!("duplicate arm"),
             Err(mpsc::RecvTimeoutError::Timeout) => (),
+        }
+    }
+}
+
+fn wait_for_exec(
+    child: &mut std::process::Child,
+    mut startup: std::process::ChildStderr,
+) -> Result<()> {
+    let flags = rustix::fs::fcntl_getfl(&startup)?;
+    rustix::fs::fcntl_setfl(&startup, flags | rustix::fs::OFlags::NONBLOCK)?;
+    let deadline = now() + Duration::from_secs(3);
+    let mut message = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        match startup.read(&mut buf) {
+            Ok(0) => {
+                ensure!(message.is_empty(), "{}", String::from_utf8_lossy(&message));
+                ensure!(
+                    child.try_wait()?.is_none(),
+                    "shell launcher exited before readiness"
+                );
+                // EOF can also mean a launcher died before exec. Corroborate it
+                // against the still-live child's executable before readiness.
+                use std::os::unix::fs::MetadataExt;
+                let shell = std::fs::metadata("/bin/sh").context("inspect shell executable")?;
+                let actual = std::fs::metadata(format!("/proc/{}/exe", child.id()))
+                    .context("shell launcher disappeared before readiness")?;
+                ensure!(
+                    (actual.dev(), actual.ino()) == (shell.dev(), shell.ino()),
+                    "shell exec could not be confirmed"
+                );
+                return Ok(());
+            }
+            Ok(n) => {
+                ensure!(
+                    message.len() + n <= 1024,
+                    "shell startup error exceeds limit"
+                );
+                message.extend_from_slice(&buf[..n]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                ensure!(now() < deadline, "shell startup timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error.into()),
         }
     }
 }

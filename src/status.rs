@@ -320,6 +320,18 @@ pub fn terminal_width() -> Option<usize> {
     })
 }
 
+pub fn error_terminal_width() -> Option<usize> {
+    use std::io::IsTerminal;
+    let stderr = std::io::stderr();
+    stderr.is_terminal().then(|| {
+        rustix::termios::tcgetwinsize(&stderr)
+            .ok()
+            .map(|size| usize::from(size.ws_col))
+            .filter(|width| *width > 0)
+            .unwrap_or(80)
+    })
+}
+
 #[cfg(test)]
 mod rendering_tests {
     use super::*;

@@ -58,9 +58,9 @@ pub(super) async fn run(config: &Path, attempt: Uuid) -> Result<()> {
     impl Drop for SessionNotice {
         fn drop(&mut self) {
             if let Some(id) = self.0 {
-                eprintln!(
+                super::diagnostic(&format!(
                     "\r\nShell session {id} cleanup unconfirmed; check with shell-receipt using the same configuration."
-                );
+                ));
             }
         }
     }
@@ -156,7 +156,7 @@ pub(super) async fn run(config: &Path, attempt: Uuid) -> Result<()> {
                         },
                         Some("output") => { let bytes=STANDARD.decode(event["data"].as_str().context("invalid shell output")?)?; ensure!(bytes.len()<=16384,"shell output exceeds limit"); io::stdout().write_all(&bytes)?; io::stdout().flush()?; },
                         Some("exit") => exit_code=event["code"].as_i64(),
-                        Some("completed") => { ensure!(event["drained"]==true,"shell cleanup unconfirmed"); completed=true; },
+                        Some("completed") => { ensure!(event["drained"]==true,"shell cleanup unconfirmed"); ensure!(started,"shell ended before startup; check that the job image contains an executable /bin/sh"); completed=true; },
                         Some("error") => bail!("{}",event["message"].as_str().unwrap_or("shell failed; cleanup unconfirmed")),
                         _ => (),
                     }
@@ -168,18 +168,16 @@ pub(super) async fn run(config: &Path, attempt: Uuid) -> Result<()> {
     drop(guard);
     drop(watcher);
     match (exit_code, session.0.take()) {
-        (Some(code), Some(id)) => {
-            eprintln!(
-                "\r\nShell exited ({code}); session {id}; check cleanup with shell-receipt using the same configuration"
-            )
-        }
-        (None, Some(id)) => {
-            eprintln!(
-                "\r\nShell ended; session {id}; check cleanup with shell-receipt using the same configuration"
-            )
-        }
-        (Some(code), None) => eprintln!("\r\nShell exited ({code}); cleanup receipt pending."),
-        (None, None) => eprintln!("\r\nShell ended; cleanup receipt pending."),
+        (Some(code), Some(id)) => super::diagnostic(&format!(
+            "\r\nShell exited ({code}); session {id}; check cleanup with shell-receipt using the same configuration"
+        )),
+        (None, Some(id)) => super::diagnostic(&format!(
+            "\r\nShell ended; session {id}; check cleanup with shell-receipt using the same configuration"
+        )),
+        (Some(code), None) => super::diagnostic(&format!(
+            "\r\nShell exited ({code}); cleanup receipt pending."
+        )),
+        (None, None) => super::diagnostic("\r\nShell ended; cleanup receipt pending."),
     }
     Ok(())
 }

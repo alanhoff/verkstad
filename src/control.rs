@@ -13,6 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 pub(crate) use terminal_watcher::run as run_terminal_watcher;
+fn diagnostic(message: &str) {
+    if let Some(width) = crate::status::error_terminal_width() {
+        eprintln!("{}", crate::status::wrap(message, width));
+    } else {
+        eprintln!("{message}");
+    }
+}
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
@@ -435,9 +442,9 @@ pub(crate) async fn import(
         "import exceeds 16 MiB staging limit"
     );
     let operation = Uuid::new_v4();
-    eprintln!(
+    diagnostic(&format!(
         "Import operation {operation}; check with verkstad cp-receipt {operation} if the connection is lost."
-    );
+    ));
     let mut stream = UnixStream::connect(location::socket(config)?)
         .await
         .context("connect to running Verkstad supervisor")?;
@@ -585,10 +592,15 @@ pub(crate) async fn follow(config: &Path, attempt: Uuid, tail: usize, json: bool
                 if json {
                     println!("{line}");
                 } else {
-                    println!(
-                        "\nTurn {}: {}",
+                    let line = format!(
+                        "Turn {}: {}",
                         event["turn"].as_str().unwrap_or(""),
                         event["state"].as_str().unwrap_or("")
+                    );
+                    println!(
+                        "\n{}",
+                        crate::status::terminal_width()
+                            .map_or(line.clone(), |width| crate::status::wrap(&line, width))
                     );
                 }
                 outcome = true;
@@ -699,17 +711,22 @@ mod stream_tests {
 
     #[tokio::test]
     async fn test_shell_runs_through_socket_and_fake_engine_to_real_helper() -> Result<()> {
-        shell_vertical(false, false).await
+        shell_vertical(false, false, false).await
     }
     #[tokio::test]
     async fn public_cli_shell_runs_through_supervisor_and_fake_engine() -> Result<()> {
-        shell_vertical(true, false).await
+        shell_vertical(true, false, false).await
     }
     #[tokio::test]
     async fn shell_turn_end_disconnects_and_reaps_helper() -> Result<()> {
-        shell_vertical(false, true).await
+        shell_vertical(false, true, false).await
     }
-    async fn shell_vertical(use_cli: bool, end_turn: bool) -> Result<()> {
+    #[tokio::test]
+    #[cfg(debug_assertions)]
+    async fn missing_shell_reports_error_through_supervisor_before_raw_mode() -> Result<()> {
+        shell_vertical(true, false, true).await
+    }
+    async fn shell_vertical(use_cli: bool, end_turn: bool, missing_shell: bool) -> Result<()> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let temp = tempfile::tempdir()?;
@@ -820,7 +837,11 @@ mod stream_tests {
                     tokio::spawn(async move {
                         let result = async {
                             let helper_path = built_binary("verkstad-shell-helper")?;
-                            let mut helper = tokio::process::Command::new(helper_path)
+                            let mut helper_command = tokio::process::Command::new(helper_path);
+                            if missing_shell {
+                                helper_command.env("VERKSTAD_TEST_MISSING_SHELL", "1");
+                            }
+                            let mut helper = helper_command
                                 .stdin(std::process::Stdio::piped())
                                 .stdout(std::process::Stdio::piped())
                                 .stderr(std::process::Stdio::null())
@@ -944,34 +965,51 @@ mod stream_tests {
                 .stderr(std::process::Stdio::from(slave.try_clone()?))
                 .kill_on_drop(true)
                 .spawn()?;
-            tokio::time::timeout(Duration::from_secs(8), async {
-                loop {
-                    if rustix::termios::tcgetattr(&slave)?.local_modes != original.local_modes {
-                        break;
+            if missing_shell {
+                let status = tokio::time::timeout(Duration::from_secs(10), cli.wait()).await??;
+                ensure!(!status.success(), "CLI accepted missing shell");
+                ensure!(
+                    rustix::termios::tcgetattr(&slave)?.local_modes == original.local_modes,
+                    "terminal entered raw mode"
+                );
+                let mut master = std::fs::File::from(master);
+                let mut text = [0u8; 4096];
+                let n = master.read(&mut text)?;
+                ensure!(
+                    String::from_utf8_lossy(&text[..n]).contains("Could not start /bin/sh"),
+                    "startup diagnostic missing: {}",
+                    String::from_utf8_lossy(&text[..n])
+                );
+            } else {
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    loop {
+                        if rustix::termios::tcgetattr(&slave)?.local_modes != original.local_modes {
+                            break;
+                        }
+                        if let Some(status) = cli.try_wait()? {
+                            bail!("CLI exited before readiness: {status}");
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    if let Some(status) = cli.try_wait()? {
-                        bail!("CLI exited before readiness: {status}");
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                Ok::<_, anyhow::Error>(())
-            })
-            .await??;
-            let mut master = std::fs::File::from(master);
-            master.write_all(b"printf ROUNDTRIP_%s OK\nexit\n")?;
-            let status = tokio::time::timeout(Duration::from_secs(10), cli.wait()).await??;
-            ensure!(status.success(), "shell CLI failed: {status}");
-            let restored = rustix::termios::tcgetattr(&slave)?;
-            ensure!(
-                restored.local_modes == original.local_modes,
-                "terminal not restored"
-            );
-            let mut text = [0u8; 4096];
-            let n = master.read(&mut text)?;
-            ensure!(
-                String::from_utf8_lossy(&text[..n]).contains("ROUNDTRIP_OK"),
-                "CLI output missing"
-            );
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
+                let mut master = std::fs::File::from(master);
+                master.write_all(b"printf ROUNDTRIP_%s OK\nexit\n")?;
+                let status = tokio::time::timeout(Duration::from_secs(10), cli.wait()).await??;
+                ensure!(status.success(), "shell CLI failed: {status}");
+                let restored = rustix::termios::tcgetattr(&slave)?;
+                ensure!(
+                    restored.local_modes == original.local_modes,
+                    "terminal not restored"
+                );
+                let mut text = [0u8; 4096];
+                let n = master.read(&mut text)?;
+                ensure!(
+                    String::from_utf8_lossy(&text[..n]).contains("ROUNDTRIP_OK"),
+                    "CLI output missing"
+                );
+            }
         } else {
             let mut viewer = UnixStream::connect(location::socket(&config)?).await?;
             let data = STANDARD.encode(b"printf ROUNDTRIP_%s OK\n");
