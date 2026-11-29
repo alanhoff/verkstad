@@ -125,7 +125,7 @@ fn real_pty_resize_ctrl_c_and_eof_reap_detached_child() -> Result<()> {
         let fd = process::pidfd_open(Pid::from_raw(raw).context("pid")?, PidfdFlags::empty())?;
         drop(helper.input.take());
         ensure!(
-            helper.finish(Duration::from_secs(5))?.success(),
+            helper.finish(Duration::from_secs(5))?.code() == Some(42),
             "helper failed"
         );
         ensure!(
@@ -170,6 +170,113 @@ fn missing_lease_ack_expires_even_with_transport_open() -> Result<()> {
             Err(rustix::io::Errno::SRCH)
         ),
         "detached child survived lease expiry"
+    );
+    Ok(())
+}
+
+#[test]
+fn either_owner_death_reaps_detached_descendants() -> Result<()> {
+    for kill_inner in [true, false] {
+        let tmp = tempfile::tempdir()?;
+        let mut sentinel = Command::new("sleep").arg("30").spawn()?;
+        let mut helper = Helper::start()?;
+        let outcome = (|| -> Result<()> {
+            helper.send(json!({"type":"arm","rows":12,"columns":40}))?;
+            let child_file = tmp.path().join("detached");
+            helper.command(&format!(
+                "setsid /bin/sh -c 'echo $$ > {}; exec sleep 30' &\n",
+                child_file.display()
+            ))?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let raw: i32 = loop {
+                if let Ok(text) = fs::read_to_string(&child_file)
+                    && let Ok(id) = text.trim().parse()
+                {
+                    break id;
+                }
+                ensure!(Instant::now() < deadline, "detached fixture did not start");
+                thread::sleep(Duration::from_millis(10));
+            };
+            let detached =
+                process::pidfd_open(Pid::from_raw(raw).context("pid")?, PidfdFlags::empty())?;
+            if kill_inner {
+                let children = format!(
+                    "/proc/{}/task/{}/children",
+                    helper.child.id(),
+                    helper.child.id()
+                );
+                let inner: i32 = fs::read_to_string(children)?
+                    .split_whitespace()
+                    .next()
+                    .context("inner missing")?
+                    .parse()?;
+                let fd = process::pidfd_open(
+                    Pid::from_raw(inner).context("inner pid")?,
+                    PidfdFlags::empty(),
+                )?;
+                process::pidfd_send_signal(&fd, Signal::KILL)?;
+                ensure!(
+                    helper.finish(Duration::from_secs(6))?.code() == Some(42),
+                    "outer failed to prove drain"
+                );
+            } else {
+                helper.child.kill()?;
+                let _ = helper.child.wait()?;
+            }
+            let until = Instant::now() + Duration::from_secs(6);
+            loop {
+                if matches!(
+                    process::pidfd_send_signal(&detached, Signal::CONT),
+                    Err(rustix::io::Errno::SRCH)
+                ) {
+                    break;
+                }
+                ensure!(
+                    Instant::now() < until,
+                    "detached child survived owner death"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            ensure!(sentinel.try_wait()?.is_none(), "sibling was killed");
+            Ok(())
+        })();
+        let _ = sentinel.kill();
+        let _ = sentinel.wait();
+        outcome?;
+    }
+    Ok(())
+}
+
+#[test]
+fn readiness_and_completion_are_reported_by_transport() -> Result<()> {
+    let mut helper = Helper::start()?;
+    helper.send(json!({"type":"arm","rows":12,"columns":40}))?;
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        ensure!(Instant::now() < until, "shell readiness missing");
+        if let Ok(event) = helper.events.recv_timeout(Duration::from_millis(100)) {
+            if event["event"] == "started" {
+                break;
+            }
+            if event["event"] == "challenge" {
+                helper.send(json!({"type":"ack","id":event["id"]}))?;
+            }
+        }
+    }
+    helper.send(json!({"type":"close"}))?;
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        ensure!(Instant::now() < until, "verified completion missing");
+        if let Ok(event) = helper.events.recv_timeout(Duration::from_millis(100))
+            && event["event"] == "completed"
+        {
+            ensure!(event["drained"] == true, "completion missing drain proof");
+            break;
+        }
+    }
+    ensure!(
+        helper.finish(Duration::from_secs(5))?.code() == Some(42),
+        "missing verified exit code"
     );
     Ok(())
 }

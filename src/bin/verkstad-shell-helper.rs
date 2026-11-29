@@ -1,4 +1,4 @@
-//! Experimental inner PTY owner. Not yet connected to the supervisor or shipped.
+//! Experimental two-owner PTY helper. Not yet connected to the supervisor or shipped.
 //! The protocol is private and may change before the two-owner lifecycle is ready.
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -50,17 +50,130 @@ fn size(fd: &impl std::os::fd::AsFd, rows: u16, columns: u16) -> Result<()> {
     Ok(())
 }
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("shell helper: {e:#}");
-        std::process::exit(1);
+    let result = match std::env::args().nth(1).as_deref() {
+        Some("--inner") => inner(),
+        Some("--pty-child") => pty_child(),
+        None => transport(),
+        _ => Err(anyhow::anyhow!("unknown helper mode")),
+    };
+    match result {
+        Ok(verified_transport) => {
+            if verified_transport {
+                std::process::exit(42);
+            }
+        }
+        Err(e) => {
+            eprintln!("shell helper: {e:#}");
+            std::process::exit(1);
+        }
     }
 }
-fn run() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--pty-child") {
-        rustix::process::setsid()?;
-        rustix::process::ioctl_tiocsctty(io::stdin())?;
-        return Err(Command::new("/bin/sh").arg("-i").exec().into());
-    }
+fn pty_child() -> Result<bool> {
+    rustix::process::setsid()?;
+    rustix::process::ioctl_tiocsctty(io::stdin())?;
+    Err(Command::new("/bin/sh").arg("-i").exec().into())
+}
+
+// Only this dedicated process may call drain_children: it owns no provider children.
+// Pipes are private to this process tree, close on exec, and carry bounded inner frames.
+fn transport() -> Result<bool> {
+    become_subreaper()?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("--inner")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let inner_pid =
+        rustix::process::Pid::from_raw(i32::try_from(child.id())?).context("invalid inner pid")?;
+    let inner_handle =
+        rustix::process::pidfd_open(inner_pid, rustix::process::PidfdFlags::empty())?;
+    let mut to_inner = child.stdin.take().context("inner stdin")?;
+    let from_inner = child.stdout.take().context("inner stdout")?;
+    let (lost_tx, lost_rx) = mpsc::sync_channel::<()>(1);
+    thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut to_inner);
+        drop(to_inner);
+        let _ = lost_tx.send(());
+    });
+    let (tx, rx) = mpsc::sync_channel::<String>(32);
+    let (written_tx, written_rx) = mpsc::sync_channel::<()>(1);
+    thread::spawn(move || {
+        let mut stdout = io::stdout().lock();
+        for frame in rx {
+            if stdout
+                .write_all(frame.as_bytes())
+                .and_then(|_| stdout.flush())
+                .is_err()
+            {
+                return;
+            }
+        }
+        let _ = written_tx.send(());
+    });
+    let output = tx.clone();
+    let reader = thread::spawn(move || {
+        let mut source = io::BufReader::new(from_inner);
+        loop {
+            let mut line = Vec::new();
+            let result = (&mut source)
+                .take(MAX_FRAME + 1)
+                .read_until(b'\n', &mut line);
+            if !matches!(result, Ok(n) if n > 0 && n as u64 <= MAX_FRAME)
+                || line.last() != Some(&b'\n')
+            {
+                break;
+            }
+            // The inner drained message is not an independently confirmed receipt.
+            if serde_json::from_slice::<serde_json::Value>(&line)
+                .ok()
+                .and_then(|v| v.get("event").and_then(|e| e.as_str()).map(str::to_owned))
+                .as_deref()
+                == Some("drained")
+            {
+                continue;
+            }
+            let Ok(line) = String::from_utf8(line) else {
+                break;
+            };
+            if output.try_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    // The inner owner has its own boot-time lease. Once it exits, any surviving
+    // children have been reparented here; ECHILD is the only cleanup proof.
+    let mut lost_at = None;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if lost_at.is_none() && lost_rx.try_recv().is_ok() {
+            lost_at = Some(now());
+        }
+        if lost_at.is_some_and(|lost| now() >= lost + Duration::from_secs(5)) {
+            match rustix::process::pidfd_send_signal(&inner_handle, rustix::process::Signal::KILL) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => (),
+                Err(error) => return Err(error.into()),
+            }
+            break child.wait()?;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    drain_children(Duration::from_secs(5))?;
+    reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("inner output reader panicked"))?;
+    emit(
+        &tx,
+        json!({"event":"completed", "inner_status":status.code(), "drained":true}),
+    )?;
+    drop(tx);
+    // A blocked transport is never treated as a delivered completion frame.
+    let _ = written_rx.recv_timeout(Duration::from_secs(1));
+    Ok(true)
+}
+fn inner() -> Result<bool> {
     become_subreaper()?;
     let (out_tx, out_rx) = mpsc::sync_channel::<String>(32);
     thread::spawn(move || {
@@ -138,7 +251,8 @@ fn run() -> Result<()> {
     drop(out_tx);
     thread::sleep(Duration::from_millis(30));
     cleanup?;
-    result
+    result?;
+    Ok(false)
 }
 fn session(
     master: &impl std::os::fd::AsFd,
@@ -174,6 +288,24 @@ fn session(
             }
         }
     });
+    // The child PID stays unreaped while inspected, so it cannot be reused.
+    // Do not claim shell readiness while the intermediate launcher is still alive.
+    use std::os::unix::fs::MetadataExt;
+    let shell = std::fs::metadata("/bin/sh").context("inspect shell executable")?;
+    let launch_deadline = now() + Duration::from_secs(3);
+    loop {
+        ensure!(
+            child.try_wait()?.is_none(),
+            "shell launcher exited before readiness"
+        );
+        if let Ok(exe) = std::fs::metadata(format!("/proc/{}/exe", child.id()))
+            && (exe.dev(), exe.ino()) == (shell.dev(), shell.ino())
+        {
+            break;
+        }
+        ensure!(now() < launch_deadline, "shell exec was not confirmed");
+        thread::sleep(Duration::from_millis(5));
+    }
     emit(out, json!({"event":"started"}))?;
     let mut writer = std::fs::File::from(master.as_fd().try_clone_to_owned()?);
     let mut deadline = now() + LEASE;
