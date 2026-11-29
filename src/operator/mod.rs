@@ -287,9 +287,41 @@ pub(crate) fn tail_logs(report: &mut Value, limit: usize) {
     }
 }
 
+/// Produce follow events from completed, retained output. Live turns require a supervisor stream.
+pub(crate) fn retained_log_events(report: &Value) -> Result<Vec<Value>> {
+    let state = report["state"].as_str().context("turn state missing")?;
+    ensure!(
+        matches!(state, "succeeded" | "failed" | "cancelled"),
+        "live log following is not yet available; use retained logs after the turn ends"
+    );
+    let mut events = Vec::new();
+    for (name, stream) in [("stdout.jsonl", "stdout"), ("stderr.log", "stderr")] {
+        if let Some(content) = report["files"][name].as_str() {
+            for line in content.split_inclusive('\n') {
+                events.push(json!({"event":"output", "stream":stream, "data":line}));
+            }
+        }
+    }
+    events.push(json!({"event":"outcome", "turn":report["id"], "state":state}));
+    Ok(events)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_follow_labels_streams_and_emits_one_outcome() -> Result<()> {
+        let report = json!({"id":"turn", "state":"succeeded", "files":{"stdout.jsonl":"one\ntwo\n", "stderr.log":"error"}});
+        let events = retained_log_events(&report)?;
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["stream"], "stdout");
+        assert_eq!(events[2]["stream"], "stderr");
+        assert_eq!(events[3]["event"], "outcome");
+        let running = json!({"state":"running", "files":{}});
+        assert!(retained_log_events(&running).is_err());
+        Ok(())
+    }
 
     #[test]
     fn tail_limits_only_retained_provider_streams() {

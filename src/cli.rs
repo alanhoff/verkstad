@@ -66,6 +66,9 @@ enum Command {
         /// Show only the last N lines of each retained provider stream.
         #[arg(long)]
         tail: Option<usize>,
+        /// Follow output until the turn ends.
+        #[arg(long)]
+        follow: bool,
     },
     /// List an issue's turns, newest first.
     Turns {
@@ -195,11 +198,39 @@ impl Cli {
             );
         }
         match &self.command {
-            Command::Logs { attempt, tail } => {
+            Command::Logs {
+                attempt,
+                tail,
+                follow,
+            } => {
                 let attempt = crate::operator::resolve_turn(config_path, attempt).await?;
                 let mut report = crate::operator::logs(config_path, env, attempt).await?;
                 if let Some(tail) = tail {
                     crate::operator::tail_logs(&mut report, *tail);
+                }
+                if *follow {
+                    let events = crate::operator::retained_log_events(&report)?;
+                    for event in events {
+                        if self.json {
+                            println!("{}", serde_json::to_string(&event)?);
+                        } else if event["event"] == "output" {
+                            print!(
+                                "[{}] {}",
+                                event["stream"].as_str().unwrap_or(""),
+                                event["data"].as_str().unwrap_or("")
+                            );
+                            if !event["data"].as_str().unwrap_or("").ends_with('\n') {
+                                println!();
+                            }
+                        } else {
+                            println!(
+                                "Turn {}: {}",
+                                event["turn"].as_str().unwrap_or(""),
+                                event["state"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
+                    return Ok(());
                 }
                 return self.output(&crate::operator::display_logs(&report), report);
             }
