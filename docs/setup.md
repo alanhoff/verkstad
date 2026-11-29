@@ -12,6 +12,8 @@ rustup toolchain install
 cargo install --path . --locked
 ```
 
+The provider build compiles the in-image shell helper from this checkout. To check the image with a running local Docker Engine, run `cargo test --locked --test shell_helper shipped_provider_image_runs_helper_as_job_user -- --ignored`. The interactive shell command is still under development.
+
 Verkstad uses `$XDG_CONFIG_HOME/verkstad/verkstad.local.yaml` when `XDG_CONFIG_HOME` is an absolute path, and `~/.config/verkstad/verkstad.local.yaml` otherwise. Use `--config PATH` to select another installation. Run `init`, `run`, and operator commands from any working directory.
 
 Place a private `.env` next to the selected YAML and set its file mode to `0600`, or supply variables through the supervisor's process environment. Use `--env-file PATH` to select a file elsewhere. Process variables take precedence over file values. Relative workflow, agent file, storage and template paths resolve from the main YAML. Agent instruction and skill paths are relative to the agent file. CSV paths are relative to the workflow file. [Example environment file](../.env.example)

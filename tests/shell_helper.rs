@@ -280,3 +280,83 @@ fn readiness_and_completion_are_reported_by_transport() -> Result<()> {
     );
     Ok(())
 }
+
+/// Build the shipped image first with `./docker/build-providers`.
+#[test]
+#[ignore = "requires Docker and local/verkstad-codex:tested built from this checkout"]
+fn shipped_provider_image_runs_helper_as_job_user() -> Result<()> {
+    let provider = Command::new("docker")
+        .args([
+            "run",
+            "--detach",
+            "--rm",
+            "--entrypoint",
+            "/bin/sh",
+            "local/verkstad-codex:tested",
+            "-c",
+            "while :; do sleep 1; done",
+        ])
+        .output()?;
+    ensure!(
+        provider.status.success(),
+        "provider fixture failed to start"
+    );
+    let id = String::from_utf8(provider.stdout)?.trim().to_owned();
+    ensure!(!id.is_empty(), "missing provider id");
+    let result = (|| -> Result<()> {
+        let mut child = Command::new("docker")
+            .args([
+                "exec",
+                "-i",
+                "--user",
+                "1000:1000",
+                "--workdir",
+                "/workspace",
+                &id,
+                "/usr/local/bin/verkstad-shell-helper",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let input = child.stdin.take();
+        let output = child.stdout.take().context("docker stdout")?;
+        let (tx, events) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if let Ok(event) = serde_json::from_str(&line)
+                    && tx.send(event).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut helper = Helper {
+            child,
+            input,
+            events,
+        };
+        helper.send(json!({"type":"arm","rows":12,"columns":40}))?;
+        helper.command("printf USER_%s $(id -u)\n")?;
+        helper.wait_text("USER_1000", Duration::from_secs(15))?;
+        helper.command("printf GROUP_%s $(id -g)\n")?;
+        helper.wait_text("GROUP_1000", Duration::from_secs(5))?;
+        helper.command("printf DIR_%s $(pwd)\n")?;
+        helper.wait_text("DIR_/workspace", Duration::from_secs(5))?;
+        helper.send(json!({"type":"close"}))?;
+        ensure!(
+            helper.finish(Duration::from_secs(10))?.code() == Some(42),
+            "missing drain confirmation"
+        );
+        let state = Command::new("docker")
+            .args(["inspect", "--format", "{{.State.Running}}", &id])
+            .output()?;
+        ensure!(
+            state.status.success() && state.stdout == b"true\n",
+            "provider did not remain running"
+        );
+        Ok(())
+    })();
+    let _ = Command::new("docker").args(["rm", "-f", &id]).output();
+    result
+}

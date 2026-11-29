@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-cd "$(dirname "$0")/providers"
+cd "$(dirname "$0")/.."
 for provider in codex claude; do
     image="local/verkstad-$provider:tested"
-    docker buildx build --load --target "$provider" --tag "$image" .
+    docker buildx build --load --file docker/providers/Dockerfile --target "$provider" --tag "$image" .
     docker image inspect --format '{{ .Id }} {{ .Os }}/{{ .Architecture }}' "$image"
 done

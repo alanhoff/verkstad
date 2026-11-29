@@ -1,4 +1,24 @@
 # syntax=docker/dockerfile:1
+FROM rust:1.100.0-slim-bookworm AS shell-build
+WORKDIR /work
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libssl-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
+COPY .cargo/config.toml .cargo/config.toml
+COPY src/ src/
+COPY config/ config/
+COPY schemas/ schemas/
+COPY migrations/ migrations/
+COPY examples/ examples/
+ARG TARGETARCH
+ARG TARGETVARIANT
+RUN --mount=type=cache,id=verkstad-provider-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=verkstad-provider-target-${TARGETARCH}${TARGETVARIANT},target=/work/target,sharing=locked \
+    find src config schemas migrations -type f -exec touch {} + \
+    && cargo build --locked --release --bin verkstad-shell-helper \
+    && install -D -m 0555 target/release/verkstad-shell-helper /out/verkstad-shell-helper
+
 FROM node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS tools
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers \
     HOME=/home/verkstad
@@ -18,7 +38,8 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && groupmod --new-name verkstad node \
     && install -d -m 1777 -o verkstad -g verkstad /home/verkstad /workspace \
     && install -d -m 0755 -o verkstad -g verkstad /home/verkstad/.agents/skills
-COPY --chmod=0555 verkstad-stdin /usr/local/bin/verkstad-stdin
+COPY --chmod=0555 docker/providers/verkstad-stdin /usr/local/bin/verkstad-stdin
+COPY --from=shell-build --chmod=0555 /out/verkstad-shell-helper /usr/local/bin/verkstad-shell-helper
 WORKDIR /workspace
 
 FROM tools AS codex
