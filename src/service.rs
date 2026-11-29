@@ -47,6 +47,7 @@ async fn supervise(
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut coord = None;
+    crate::operator::exports::recover(store).await?;
     let mut ticker = interval(Duration::from_secs(cfg.main.runtime.scheduler_tick_seconds));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut reconnect = Instant::now();
@@ -91,6 +92,15 @@ async fn supervise(
                             crate::operator::imports::publish_with_options(store, &cfg.main.storage.workspace_root, issue, &destination, staged, idle, crate::operator::imports::PublishOptions { operation, overwrite, recursive }).await
                         }.await.map_err(|e| env.redact(&format!("{e:#}"))),
                         None => Err("Docker inventory is unavailable; retained import refused".into()),
+                    },
+                    Admin::ExportTree { issue, source } => match &coord {
+                        Some(c) => async {
+                            use base64::{Engine as _, engine::general_purpose::STANDARD};
+                            let idle = import_inventory_idle(c, issue, now).await?;
+                            let bytes = crate::operator::exports::snapshot(store, &cfg.main.storage.workspace_root, issue, &source, idle).await?;
+                            Ok::<_, anyhow::Error>(json!({"archive":STANDARD.encode(bytes)}))
+                        }.await.map_err(|e| env.redact(&format!("{e:#}"))),
+                        None => Err("Docker inventory is unavailable; retained export refused".into()),
                     },
                 };
                 let _=reply.send(result);

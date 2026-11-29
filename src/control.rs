@@ -51,6 +51,10 @@ enum Request {
         #[serde(default)]
         recursive: bool,
     },
+    ExportTree {
+        issue: Uuid,
+        source: String,
+    },
     ImportReceipt {
         operation: Uuid,
     },
@@ -80,6 +84,10 @@ pub(crate) enum Admin {
         staged: tempfile::NamedTempFile,
         overwrite: bool,
         recursive: bool,
+    },
+    ExportTree {
+        issue: Uuid,
+        source: String,
     },
 }
 pub(crate) type Commands = mpsc::Sender<(Admin, oneshot::Sender<Result<Value, String>>)>;
@@ -246,6 +254,50 @@ impl Socket {
                         stream.shutdown().await?;
                         return Ok(());
                     }
+                    Ok(Request::ExportTree { issue, source }) => {
+                        use base64::{Engine as _, engine::general_purpose::STANDARD};
+                        let _permit = live_slots
+                            .try_acquire()
+                            .context("too many transfer sessions")?;
+                        let (tx, rx) = oneshot::channel();
+                        admin
+                            .send((Admin::ExportTree { issue, source }, tx))
+                            .await
+                            .context("supervisor is stopping")?;
+                        let response = rx.await.context("supervisor stopped")?;
+                        match response {
+                            Ok(value) => {
+                                let bytes = STANDARD.decode(
+                                    value["archive"]
+                                        .as_str()
+                                        .context("missing export archive")?,
+                                )?;
+                                ensure!(
+                                    bytes.len() as u64 <= IMPORT_LIMIT,
+                                    "export exceeds transfer limit"
+                                );
+                                let header = serde_json::to_vec(&Response::Report(
+                                    serde_json::json!({"bytes":bytes.len()}),
+                                ))?;
+                                tokio::time::timeout(Duration::from_secs(30), async {
+                                    stream.write_all(&header).await?;
+                                    stream.write_all(b"\n").await?;
+                                    stream.write_all(&bytes).await?;
+                                    stream.shutdown().await
+                                })
+                                .await
+                                .context("export delivery timed out")??;
+                            }
+                            Err(error) => {
+                                stream
+                                    .write_all(&serde_json::to_vec(&Response::Error(error))?)
+                                    .await?;
+                                stream.write_all(b"\n").await?;
+                                stream.shutdown().await?;
+                            }
+                        }
+                        return Ok(());
+                    }
                     Ok(Request::ShellReceipt { session }) => {
                         let id = session.to_string();
                         let report=store.call(move |db| {
@@ -279,6 +331,7 @@ impl Socket {
                             Request::Follow { .. } => unreachable!(),
                             Request::Shell { .. } => unreachable!(),
                             Request::Import { .. } => unreachable!(),
+                            Request::ExportTree { .. } => unreachable!(),
                             Request::ImportReceipt { .. } => unreachable!(),
                             Request::ShellReceipt { .. } => unreachable!(),
                         };
@@ -417,6 +470,40 @@ pub(crate) async fn import(
         Response::Error(detail) => bail!("{detail}"),
         _ => bail!("unexpected import response; check the operation receipt"),
     }
+}
+
+pub(crate) async fn export_tree(
+    config: &Path,
+    issue: Uuid,
+    source: &str,
+    destination: &Path,
+) -> Result<Value> {
+    let mut stream = UnixStream::connect(location::socket(config)?)
+        .await
+        .context("connect to running Verkstad supervisor")?;
+    let mut request = serde_json::to_vec(&Request::ExportTree {
+        issue,
+        source: source.to_owned(),
+    })?;
+    request.push(b'\n');
+    stream.write_all(&request).await?;
+    let response: Response = serde_json::from_slice(
+        &tokio::time::timeout(Duration::from_secs(60), read_line(&mut stream))
+            .await
+            .context("export snapshot timed out")??,
+    )?;
+    let size = match response {
+        Response::Report(value) => value["bytes"].as_u64().context("missing export length")?,
+        Response::Error(error) => bail!("{error}"),
+        _ => bail!("unexpected export response"),
+    };
+    ensure!(size <= IMPORT_LIMIT, "export exceeds transfer limit");
+    let mut bytes = vec![0; usize::try_from(size)?];
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut bytes))
+        .await
+        .context("export delivery timed out")??;
+    crate::operator::exports::publish_local(&bytes, destination)?;
+    Ok(serde_json::json!({"source":source,"destination":destination,"bytes":size}))
 }
 
 async fn stage_import(
@@ -1381,8 +1468,23 @@ mod stream_tests {
         let root_task = root.clone();
         let (sent, mut received) = mpsc::channel(2);
         let worker = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (command, reply) = commands.recv().await.context("missing admin request")?;
+                if let Admin::ExportTree { issue, source } = command {
+                    use base64::{Engine as _, engine::general_purpose::STANDARD};
+                    let result = crate::operator::exports::snapshot(
+                        &store_task,
+                        &root_task,
+                        issue,
+                        &source,
+                        true,
+                    )
+                    .await
+                    .map(|bytes| serde_json::json!({"archive":STANDARD.encode(bytes)}))
+                    .map_err(|e| format!("{e:#}"));
+                    let _ = reply.send(result);
+                    continue;
+                }
                 let Admin::Import {
                     issue,
                     operation,
@@ -1418,7 +1520,7 @@ mod stream_tests {
         let server = tokio::spawn(async move {
             let env = crate::config::Environment::process();
             let slots = Arc::new(Semaphore::new(8));
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let stream = socket.accept().await?;
                 Socket::serve(stream, &store_task, &admin, &env, &slots).await?;
             }
@@ -1495,9 +1597,55 @@ mod stream_tests {
             [0, 255, 4]
         );
         assert!(path.join("artifacts/tree/nested/empty").is_dir());
+        let export = dir.path().join("tree-export");
+        let cli = crate::cli::Cli::try_parse_from([
+            "verkstad",
+            "--config",
+            config.to_str().unwrap(),
+            "cp",
+            "--issue",
+            &issue.to_string(),
+            "-r",
+            "remote:/workspace/artifacts/tree",
+            export.to_str().unwrap(),
+        ])?;
+        cli.execute().await?;
+        assert_eq!(fs::read(export.join("nested/data"))?, [0, 255, 4]);
+        assert!(export.join("nested/empty").is_dir());
         worker.await??;
         server.await??;
         store.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_tree_export_does_not_publish() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.yaml");
+        crate::config::write_defaults(&config, crate::config::SourceType::Csv, None, None)?;
+        let socket = Socket::bind(&config)?;
+        let task = tokio::spawn(async move {
+            let mut stream = socket.accept().await?;
+            let _request = read_line(&mut stream).await?;
+            stream
+                .write_all(b"{\"Report\":{\"bytes\":100}}\npartial")
+                .await?;
+            stream.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let destination = dir.path().join("output");
+        assert!(
+            export_tree(
+                &config,
+                Uuid::new_v4(),
+                "remote:/workspace/artifacts/tree",
+                &destination
+            )
+            .await
+            .is_err()
+        );
+        assert!(!destination.exists());
+        task.await??;
         Ok(())
     }
 

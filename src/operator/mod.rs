@@ -1,6 +1,7 @@
 //! Operator inspection and supervisor-owned cleanup.
 mod cleanup;
 mod copy;
+pub(crate) mod exports;
 pub(crate) mod imports;
 pub(crate) mod tree;
 pub use cleanup::{cleanup, maintain};

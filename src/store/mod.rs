@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/0009_shell_completion.sql"),
     include_str!("../../migrations/0010_shell_receipts.sql"),
     include_str!("../../migrations/0011_import_kind.sql"),
+    include_str!("../../migrations/0012_workspace_exports.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 

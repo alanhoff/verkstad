@@ -238,15 +238,24 @@ impl Cli {
                 )
                 .await?;
                 let report = if source.starts_with("remote:") {
-                    anyhow::ensure!(!recursive, "recursive retained export is not yet available");
-                    crate::operator::retained_copy(
-                        config_path,
-                        issue,
-                        source,
-                        destination,
-                        *overwrite,
-                    )
-                    .await?
+                    if *recursive {
+                        crate::control::export_tree(
+                            config_path,
+                            issue,
+                            source,
+                            Path::new(destination),
+                        )
+                        .await?
+                    } else {
+                        crate::operator::retained_copy(
+                            config_path,
+                            issue,
+                            source,
+                            destination,
+                            *overwrite,
+                        )
+                        .await?
+                    }
                 } else {
                     crate::control::import(
                         config_path,
