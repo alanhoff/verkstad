@@ -276,9 +276,31 @@ pub fn display_logs(report: &Value) -> String {
     out
 }
 
+/// Apply a line limit to provider streams while leaving final messages and metadata intact.
+pub(crate) fn tail_logs(report: &mut Value, limit: usize) {
+    for name in ["stdout.jsonl", "stderr.log"] {
+        if let Some(text) = report["files"][name].as_str() {
+            let lines: Vec<_> = text.split_inclusive('\n').collect();
+            let start = lines.len().saturating_sub(limit);
+            report["files"][name] = Value::String(lines[start..].concat());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_limits_only_retained_provider_streams() {
+        let mut report = json!({"files":{"stdout.jsonl":"first\nsecond\nthird", "stderr.log":"one\ntwo\n", "final.md":"result"}});
+        tail_logs(&mut report, 1);
+        assert_eq!(report["files"]["stdout.jsonl"], "third");
+        assert_eq!(report["files"]["stderr.log"], "two\n");
+        assert_eq!(report["files"]["final.md"], "result");
+        tail_logs(&mut report, 0);
+        assert_eq!(report["files"]["stdout.jsonl"], "");
+    }
 
     #[test]
     fn lookup_rejects_ambiguity_and_accepts_exact_references() -> Result<()> {

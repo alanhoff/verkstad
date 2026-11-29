@@ -66,6 +66,18 @@ impl Identity {
     }
 }
 
+fn verify_live_target(identity: &Identity, id: &str, container: &Container) -> Result<()> {
+    ensure!(
+        container.id == id && identity.matches(container),
+        "persisted Docker ID has conflicting name or labels"
+    );
+    ensure!(
+        container.phase == Phase::Running,
+        "turn is no longer running; use retained logs"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -503,6 +515,13 @@ impl Engine {
             .context("managed container missing")
     }
 
+    /// Revalidate a recorded provider container immediately before a live operation.
+    pub async fn live_target(&self, identity: &Identity, id: &str) -> Result<Container> {
+        let current = self.owned(identity, id).await?;
+        verify_live_target(identity, id, &current)?;
+        Ok(current)
+    }
+
     pub async fn ensure_created(&self, identity: &Identity, spec: &JobSpec) -> Result<Container> {
         self.ensure_container(identity, spec.create_body(identity)?)
             .await
@@ -667,6 +686,35 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_target_requires_recorded_id_name_labels_and_running_phase() -> Result<()> {
+        let identity = Identity {
+            installation: Uuid::new_v4(),
+            issue: Uuid::new_v4(),
+            attempt: Uuid::new_v4(),
+        };
+        let mut container = Container {
+            id: "recorded".into(),
+            name: identity.name(),
+            image_id: "image".into(),
+            labels: identity.labels(),
+            phase: Phase::Running,
+        };
+        verify_live_target(&identity, "recorded", &container)?;
+        assert!(verify_live_target(&identity, "different", &container).is_err());
+        container.name = "different".into();
+        assert!(verify_live_target(&identity, "recorded", &container).is_err());
+        container.name = identity.name();
+        container
+            .labels
+            .insert(ISSUE_LABEL.into(), Uuid::new_v4().to_string());
+        assert!(verify_live_target(&identity, "recorded", &container).is_err());
+        container.labels = identity.labels();
+        container.phase = Phase::Stopping;
+        assert!(verify_live_target(&identity, "recorded", &container).is_err());
+        Ok(())
+    }
 
     #[test]
     fn workflow_mounts_extend_the_existing_job_fingerprint() -> Result<()> {

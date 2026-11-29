@@ -61,7 +61,12 @@ enum Command {
     /// Cancel future work and stop the running turn.
     Cancel { issue: String },
     /// Display a turn's retained stdout, stderr and outcome.
-    Logs { attempt: String },
+    Logs {
+        attempt: String,
+        /// Show only the last N lines of each retained provider stream.
+        #[arg(long)]
+        tail: Option<usize>,
+    },
     /// List an issue's turns, newest first.
     Turns {
         issue: String,
@@ -190,9 +195,12 @@ impl Cli {
             );
         }
         match &self.command {
-            Command::Logs { attempt } => {
+            Command::Logs { attempt, tail } => {
                 let attempt = crate::operator::resolve_turn(config_path, attempt).await?;
-                let report = crate::operator::logs(config_path, env, attempt).await?;
+                let mut report = crate::operator::logs(config_path, env, attempt).await?;
+                if let Some(tail) = tail {
+                    crate::operator::tail_logs(&mut report, *tail);
+                }
                 return self.output(&crate::operator::display_logs(&report), report);
             }
             Command::Turns {
