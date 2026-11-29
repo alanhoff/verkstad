@@ -1,5 +1,6 @@
 //! Operator inspection and supervisor-owned cleanup.
 mod cleanup;
+mod copy;
 pub use cleanup::{cleanup, maintain};
 
 use crate::{
@@ -210,6 +211,32 @@ pub(crate) async fn status(path: &Path, env: &Environment, issue: Option<Uuid>) 
     let mut report = report?;
     env.redact_document(&mut report, &cfg);
     Ok(report)
+}
+
+pub(crate) async fn retained_copy(
+    path: &Path,
+    issue: Uuid,
+    source: &str,
+    destination: &str,
+) -> Result<Value> {
+    let (cfg, store) = inspection(path).await?;
+    let id = issue.to_string();
+    let registered = store
+        .call(move |db| {
+            Ok(
+                db.query_row("SELECT workspace_path FROM issues WHERE id=?", [id], |r| {
+                    r.get::<_, String>(0)
+                })?,
+            )
+        })
+        .await?;
+    store.close().await?;
+    let expected = cfg.main.storage.workspace_root.join(issue.to_string());
+    ensure!(
+        Path::new(&registered) == expected,
+        "workspace path does not match issue registration"
+    );
+    copy::retained(&cfg.main.storage.workspace_root, issue, source, destination)
 }
 
 /// The files `finish` retains for each turn.

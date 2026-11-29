@@ -70,6 +70,19 @@ enum Command {
         #[arg(long)]
         follow: bool,
     },
+    /// Copy files to or from a turn or retained issue workspace.
+    Cp {
+        #[arg(long, conflicts_with = "turn", required_unless_present = "turn")]
+        issue: Option<String>,
+        #[arg(long, conflicts_with = "issue", required_unless_present = "issue")]
+        turn: Option<String>,
+        #[arg(short, long)]
+        recursive: bool,
+        #[arg(long)]
+        overwrite: bool,
+        source: String,
+        destination: String,
+    },
     /// List an issue's turns, newest first.
     Turns {
         issue: String,
@@ -198,6 +211,29 @@ impl Cli {
             );
         }
         match &self.command {
+            Command::Cp {
+                issue,
+                turn,
+                recursive,
+                overwrite,
+                source,
+                destination,
+            } => {
+                anyhow::ensure!(turn.is_none(), "live turn copy is not yet available");
+                anyhow::ensure!(!recursive, "recursive copy is not yet available");
+                anyhow::ensure!(
+                    !overwrite,
+                    "overwrite is not yet available; choose a fresh destination"
+                );
+                let issue = crate::operator::resolve_issue(
+                    config_path,
+                    issue.as_deref().context("issue is required")?,
+                )
+                .await?;
+                let report =
+                    crate::operator::retained_copy(config_path, issue, source, destination).await?;
+                return self.output(&format!("Copied {} bytes", report["bytes"]), report);
+            }
             Command::Logs {
                 attempt,
                 tail,
