@@ -48,8 +48,18 @@ profiles:
       memory_mb: 4096
       cpus: 2
 
-roles_files:
-  - ./agents/core.yaml
+agents:
+  - ./agents/delivery-agent.yaml
+  - ./agents/code-agent.yaml
+  - ./agents/review-agent.yaml
+
+mcp_servers:
+  linear:
+    url: https://mcp.linear.app/mcp
+    bearer_token_env: LINEAR_API_KEY
+  github:
+    url: https://api.githubcopilot.com/mcp/
+    bearer_token_env: GITHUB_TOKEN
 
 workflows:
   - ./workflows/linear.yaml

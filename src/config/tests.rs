@@ -317,7 +317,26 @@ fn generated_and_shipped_defaults_parse_with_their_own_assets() -> Result<()> {
             .assets
             .contains_key(&loaded.roles["code-agent"].instructions_file)
     );
+    assert_eq!(loaded.main.agents.len(), 3);
+    assert!(loaded.mcp_servers.contains_key("linear"));
     assert!(write_defaults(&path, crate::config::SourceType::Linear, None, None).is_err());
+    for source in [
+        SourceType::GithubIssues,
+        SourceType::GithubPrs,
+        SourceType::Csv,
+    ] {
+        let path = dir.path().join(source.as_str()).join("verkstad.yaml");
+        write_defaults(&path, source, None, None)?;
+        let loaded = LoadedConfig::load(&path)?;
+        assert_eq!(loaded.main.agents.len(), 3);
+        assert!(!loaded.mcp_servers.contains_key("linear"));
+        assert!(
+            loaded
+                .roles
+                .values()
+                .all(|agent| agent.mcp_servers.iter().all(|name| name != "linear"))
+        );
+    }
     Ok(())
 }
 
@@ -333,8 +352,8 @@ fn configuration_rejects_invalid_references_types_and_weakened_acceptance() -> R
             "token_env: GITHUB_TOKEN\n  merge_method: squash",
         ),
         (
-            "./agents/core.yaml",
-            "./agents/core.yaml\n  - ./agents/core.yaml",
+            "./agents/delivery-agent.yaml",
+            "./agents/delivery-agent.yaml\n  - ./agents/delivery-agent.yaml",
         ),
         ("from_env: OPENAI_API_KEY", "from_env: GITHUB_TOKEN"),
         ("./var/verkstad.sqlite3", "./var/workspaces/leaked.sqlite3"),
@@ -359,20 +378,46 @@ fn configuration_rejects_invalid_references_types_and_weakened_acceptance() -> R
         assert!(LoadedConfig::load(&path).is_err(), "{source}");
     }
     fs::write(&workflow_path, workflow)?;
-    let role_path = dir.path().join("agents/core.yaml");
-    let roles = fs::read_to_string(&role_path)?;
+    let agent_file = dir.path().join("agents/delivery-agent.yaml");
+    let agent = fs::read_to_string(&agent_file)?;
     for (source, replacement) in [
-        ("  delivery-agent:", "  renamed:"),
+        ("id: delivery-agent\n", ""),
+        ("id: delivery-agent", "id: renamed"),
         ("profile: codex", "profile: missing"),
         ("./prompts/delivery.md", "./absent"),
+        ("skills: []", "skills: []\nmystery: true"),
     ] {
-        fs::write(&role_path, roles.replace(source, replacement))?;
-        assert!(LoadedConfig::load(&path).is_err());
+        fs::write(&agent_file, agent.replace(source, replacement))?;
+        assert!(LoadedConfig::load(&path).is_err(), "{source}");
     }
-    let code = roles.split_once("  code-agent:\n").unwrap().1;
-    let specialist = code.split_once("  review-agent:\n").unwrap().0;
-    fs::write(&role_path, format!("{roles}\n  researcher:\n{specialist}"))?;
-    assert_eq!(LoadedConfig::load(&path)?.roles.len(), 4);
+    fs::write(&agent_file, agent)?;
+
+    let mut config: Config = read_yaml(&path)?;
+    config.agents.push("./agents/researcher.yaml".into());
+    fs::write(&path, serde_saphyr::to_string(&config)?)?;
+    let researcher_file = dir.path().join("agents/researcher.yaml");
+    let code = fs::read_to_string(dir.path().join("agents/code-agent.yaml"))?;
+    fs::write(&researcher_file, &code)?;
+    assert!(
+        LoadedConfig::load(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate agent ID code-agent")
+    );
+    fs::write(
+        &researcher_file,
+        format!(
+            "{}\nmodel: sonnet\nreasoning: high\n",
+            code.replace("id: code-agent", "id: researcher")
+        ),
+    )?;
+    let loaded = LoadedConfig::load(&path)?;
+    assert_eq!(loaded.roles.len(), 4);
+    assert_eq!(loaded.roles["researcher"].model.as_deref(), Some("sonnet"));
+    assert_eq!(
+        loaded.roles["researcher"].reasoning.as_deref(),
+        Some("high")
+    );
     Ok(())
 }
 

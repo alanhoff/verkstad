@@ -14,7 +14,14 @@ pub struct Config {
     pub runtime: Runtime,
     pub github: Github,
     pub profiles: BTreeMap<String, Profile>,
+    /// Paths to individual agent definitions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<PathBuf>,
+    /// Legacy files containing grouped agent definitions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles_files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_servers: BTreeMap<String, McpServer>,
     #[serde(default)]
     pub workflows: Vec<PathBuf>,
     pub workspace_templates: WorkspaceTemplates,
@@ -274,6 +281,15 @@ pub struct Transport {
     pub request_timeout_seconds: u64,
     pub backoff_initial_seconds: u64,
     pub backoff_max_seconds: u64,
+}
+
+/// One agent definition, with an ID independent of the file name.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentFile {
+    pub id: String,
+    #[serde(flatten)]
+    pub role: Role,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

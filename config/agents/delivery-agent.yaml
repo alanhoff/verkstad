@@ -1,0 +1,6 @@
+id: delivery-agent
+description: Deliver and verify the outcome of a issue.
+profile: codex
+instructions_file: ./prompts/delivery.md
+skills: []
+mcp_servers: [verkstad, linear, github]

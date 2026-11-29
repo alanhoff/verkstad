@@ -1,0 +1,6 @@
+id: review-agent
+description: Review a change against its issue and report blocking findings.
+profile: codex
+instructions_file: ../templates/skills/independent-review/SKILL.md
+skills: []
+mcp_servers: [verkstad, linear, github]
