@@ -137,6 +137,17 @@ profiles:
 
 Each file declares its own unique `id`. Agents select that ID with `profile`. Set `agents_md` in either provider's profile to a Markdown path. Verkstad mounts the contents as the provider's user-level `AGENTS.md` or `CLAUDE.md`, separate from the agent's system instructions. Omit it to supply no profile instructions.
 
+The shipped Claude profile uses an API key by default. To use your own Claude subscription on your installation, run `claude setup-token` in your terminal and approve the browser prompt. Set the resulting `CLAUDE_CODE_OAUTH_TOKEN` in the supervisor environment or its private `.env` file. In a Claude profile, set:
+
+```yaml
+provider: claude
+auth: {kind: claude}
+```
+
+Select that profile's ID in the agent file with `profile: claude` (or its configured ID). All profiles using this auth kind share the installation operator's token. To renew it, run `claude setup-token` again, replace the environment value and restart the supervisor. See [Claude Code authentication](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token).
+
+Verkstad clears `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` in these jobs because they take precedence over the subscription token. Use direct Anthropic access in the image and Claude settings; an `apiKeyHelper`, cloud provider, or signed-in gateway can also take precedence. Do not use Claude's bare mode, which ignores OAuth.
+
 To upgrade an inline `profiles` map, move each entry's settings to a file, add its old map key as `id`, and list the paths as above. Remove `workspace_templates`. Put its instruction file under each profile that should use it, and list needed skill directories under each agent's `skills`. Existing workspaces are not edited; any old `/workspace/AGENTS.md` remains a workspace file.
 
 Set `plugins` in a profile to install native plugins. For example, add this to a Claude profile:

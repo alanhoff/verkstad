@@ -53,6 +53,7 @@ pub(crate) async fn probe(
                 .await??;
             json!({"kind":"state_directory","credential_file_valid":true})
         }
+        ProfileAuth::Claude {} => json!({"kind":"claude","variable":"CLAUDE_CODE_OAUTH_TOKEN"}),
         ProfileAuth::Chatgpt {} => {
             let directory = ChatgptDirectory::for_profile(database, name);
             tokio::task::spawn_blocking(move || {

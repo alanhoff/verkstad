@@ -339,7 +339,9 @@ impl Workspace {
 
         let credential_file = native::credential_file(provider);
         match &profile.auth {
-            ProfileAuth::Env { .. } => native::remove_file_if_any(&state, credential_file)?,
+            ProfileAuth::Env { .. } | ProfileAuth::Claude {} => {
+                native::remove_file_if_any(&state, credential_file)?
+            }
             ProfileAuth::StateDirectory { path, .. } => {
                 let bytes = native::import_credential(path, provider)?;
                 let source = files::write(

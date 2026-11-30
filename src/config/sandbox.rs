@@ -143,7 +143,9 @@ impl SandboxConfig {
                 .into_iter()
                 .filter_map(|profile| match &profile.auth {
                     ProfileAuth::StateDirectory { path, .. } => Some(path.clone()),
-                    ProfileAuth::Env { .. } | ProfileAuth::Chatgpt {} => None,
+                    ProfileAuth::Env { .. } | ProfileAuth::Chatgpt {} | ProfileAuth::Claude {} => {
+                        None
+                    }
                 }),
         );
         for path in &mut protected {

@@ -256,6 +256,16 @@ fn validate_profile(profile: &Profile, reserved: &BTreeSet<&str>) -> Result<()> 
                 "shared credential refresh writes are unsupported; refresh the host credential outside jobs"
             );
         }
+        ProfileAuth::Claude {} => {
+            ensure!(
+                profile.provider == Provider::Claude,
+                "Claude authentication requires the Claude provider"
+            );
+            ensure!(
+                !reserved.contains("CLAUDE_CODE_OAUTH_TOKEN"),
+                "profile auth cannot forward a host credential"
+            );
+        }
         ProfileAuth::Chatgpt {} => ensure!(
             profile.provider == Provider::Codex,
             "ChatGPT authentication requires the Codex provider"
