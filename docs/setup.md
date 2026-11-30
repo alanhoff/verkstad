@@ -65,7 +65,7 @@ source:
     all:
       - {field: team_key, op: eq, value: ENG}
       - {field: label_name, op: eq, value: agent-ready}
-orchestrator: delivery-agent
+orchestrator: orchestrator
 ```
 
 Use `source.config.auth.kind: oauth` for a bearer token. Init can discover the team's key and status names if you supply `LINEAR_TEAM_ID` and `LINEAR_API_KEY`. Supply your own team mapping if those values are omitted.
@@ -84,7 +84,7 @@ source:
   filter:
     all:
       - {field: label, op: eq, value: agent-ready}
-orchestrator: delivery-agent
+orchestrator: orchestrator
 ```
 
 **[GitHub pull requests](../config/workflows/github-prs.yaml)**
@@ -102,7 +102,7 @@ source:
     all:
       - {field: label, op: eq, value: agent-ready}
       - {field: draft, op: eq, value: false}
-orchestrator: delivery-agent
+orchestrator: orchestrator
 ```
 
 For either GitHub source, init leaves the placeholder if `GITHUB_REPOSITORY` is unset. Set the actual repository before running doctor. The default endpoint is `https://api.github.com` and the reply needle is `ANSWER:`. Both are configurable under `source.config`. Both sources filter by label, assignee, author, milestone, creation time and update time. Pull requests also support `base`, `head` and `draft`.
@@ -116,7 +116,7 @@ source:
   config:
     path: ./work.csv
     poll_seconds: 30
-orchestrator: delivery-agent
+orchestrator: orchestrator
 ```
 
 Use a writable CSV file on the supervisor host. It must have `id`, `title`, `status`, `question` and `answer` columns; `body` is optional. IDs are unique and non-empty. Other columns are included in the turn input and preserved. Filters can use any column with `eq` or `in` on strings, or `is_null` for an empty cell. Verkstad changes only `status`, `question` and `answer` on the rows it claims. Saving an old copy from a spreadsheet program can overwrite those changes.
@@ -238,17 +238,18 @@ List each agent's YAML file under `agents` in the main configuration.
 
 ```yaml
 agents:
-  - ./agents/delivery-agent.yaml
-  - ./agents/code-agent.yaml
-  - ./agents/review-agent.yaml
+  - ./agents/orchestrator.yaml
+  - ./agents/researcher.yaml
+  - ./agents/worker.yaml
+  - ./agents/reviewer.yaml
 ```
 
 Every file defines one agent with a unique `id`. Use that ID in a workflow's `orchestrator` field to assign its owner. An agent can own one run and take ordinary turns in another. Codex receives the instructions file as developer instructions. Claude adds it at the end of its system prompt.
 
-Set `model`, `reasoning` or both in the agent file to override the corresponding profile defaults. Omit a field or set it to `null` to inherit the profile setting. This example configures the Claude-backed agent in `agents/code-agent.yaml`.
+Set `model`, `reasoning` or both in the agent file to override the corresponding profile defaults. Omit a field or set it to `null` to inherit the profile setting. This example configures the Claude-backed agent in `agents/worker.yaml`.
 
 ```yaml
-id: code-agent
+id: worker
 description: Make and check a repository change.
 profile: claude
 instructions_file: ./prompts/code-change.md

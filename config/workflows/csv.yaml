@@ -4,4 +4,4 @@ source:
   config:
     path: ./work.csv
     poll_seconds: 30
-orchestrator: delivery-agent
+orchestrator: orchestrator

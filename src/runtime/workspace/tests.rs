@@ -87,7 +87,7 @@ fn chatgpt_stages_the_session_link_and_scrubs_refreshed_credentials() -> Result<
 
     workspace.prepare(
         &cfg,
-        "delivery-agent",
+        "orchestrator",
         &cfg.profiles["codex"],
         ("session", None),
         attempt,
@@ -147,7 +147,7 @@ fn reject_workspace_links_and_other_issue_paths() -> Result<()> {
     assert!(
         ws.prepare(
             &cfg,
-            "code-agent",
+            "worker",
             &cfg.profiles["claude"],
             ("../escape", None),
             next,
@@ -179,7 +179,7 @@ fn saved_state_import_archive_and_resume_are_context_scoped() -> Result<()> {
     let native = Uuid::new_v4().to_string();
     let prepared = ws.prepare(
         &cfg,
-        "code-agent",
+        "worker",
         &cfg.profiles["claude"],
         ("ctx", None),
         attempt,
@@ -239,14 +239,7 @@ fn private_inputs_remain_immutable_across_job_recovery() -> Result<()> {
     let (_dir, cfg, ws) = workspace()?;
     let attempt = Uuid::new_v4();
     let profile = &cfg.profiles["codex"];
-    let mut prepared = ws.prepare(
-        &cfg,
-        "delivery-agent",
-        profile,
-        ("ctx", None),
-        attempt,
-        false,
-    )?;
+    let mut prepared = ws.prepare(&cfg, "orchestrator", profile, ("ctx", None), attempt, false)?;
     ws.stage(&mut prepared, "finite prompt", "[user]\n")?;
     for mount in &prepared.mounts {
         assert_eq!(mount.validated_source(attempt, &ws.private)?, mount.source);
@@ -264,14 +257,7 @@ fn private_inputs_remain_immutable_across_job_recovery() -> Result<()> {
     assert_eq!(std::fs::read(&source.source)?, b"finite prompt");
     // The git configuration carries the job token, so only the private copy exists.
     assert!(!ws.root.join(job(attempt)).join("gitconfig").exists());
-    let mut retried = ws.prepare(
-        &cfg,
-        "delivery-agent",
-        profile,
-        ("ctx", None),
-        attempt,
-        false,
-    )?;
+    let mut retried = ws.prepare(&cfg, "orchestrator", profile, ("ctx", None), attempt, false)?;
     ws.stage(&mut retried, "finite prompt", "[user]\n")?;
     assert!(
         ws.stage(&mut retried, "different prompt", "[user]\n")

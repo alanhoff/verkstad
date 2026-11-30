@@ -1,5 +1,5 @@
-id: code-agent
-description: Make and check a repository change.
+id: worker
+description: Implement the assigned repository change and report the branch, commit, and result.
 profile: claude
 instructions_file: ./prompts/code-change.md
 skills: [./skills/github-delivery, ./skills/linear-issue, ./skills/independent-review]

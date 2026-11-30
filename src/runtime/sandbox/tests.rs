@@ -283,15 +283,7 @@ sandbox:
         .unwrap();
     assert_eq!(second.issue_id, issue.to_string());
     assert_eq!(
-        run_turn(
-            &coord,
-            &edited,
-            &env,
-            &second,
-            &writable,
-            Some("code-agent")
-        )
-        .await?,
+        run_turn(&coord, &edited, &env, &second, &writable, Some("worker")).await?,
         codex
     );
     fs::remove_file(writable.join("result"))?;
@@ -300,7 +292,7 @@ sandbox:
     let third = admission::admit_next(&coord.store, &edited, 1)
         .await?
         .unwrap();
-    assert_eq!(third.agent_id, "code-agent");
+    assert_eq!(third.agent_id, "worker");
     let claude = run_turn(&coord, &edited, &env, &third, &writable, None).await?;
     assert_ne!(codex, claude);
     assert_eq!(fs::read_to_string(writable.join("result"))?, "claude");

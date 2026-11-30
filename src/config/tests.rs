@@ -269,7 +269,7 @@ fn only_servers_listed_by_a_role_require_an_environment_value() -> Result<()> {
     );
     cfg.validation_report(&env)?;
     cfg.roles
-        .get_mut("code-agent")
+        .get_mut("worker")
         .unwrap()
         .mcp_servers
         .push("extra".into());
@@ -316,9 +316,9 @@ fn generated_and_shipped_defaults_parse_with_their_own_assets() -> Result<()> {
     assert!(
         loaded
             .assets
-            .contains_key(&loaded.roles["code-agent"].instructions_file)
+            .contains_key(&loaded.roles["worker"].instructions_file)
     );
-    assert_eq!(loaded.main.agents.len(), 3);
+    assert_eq!(loaded.main.agents.len(), 4);
     assert!(loaded.mcp_servers.contains_key("linear"));
     assert!(write_defaults(&path, crate::config::SourceType::Linear, None, None).is_err());
     for source in [
@@ -329,7 +329,7 @@ fn generated_and_shipped_defaults_parse_with_their_own_assets() -> Result<()> {
         let path = dir.path().join(source.as_str()).join("verkstad.yaml");
         write_defaults(&path, source, None, None)?;
         let loaded = LoadedConfig::load(&path)?;
-        assert_eq!(loaded.main.agents.len(), 3);
+        assert_eq!(loaded.main.agents.len(), 4);
         assert!(!loaded.mcp_servers.contains_key("linear"));
         assert!(
             loaded
@@ -356,8 +356,8 @@ fn configuration_rejects_invalid_references_types_and_weakened_acceptance() -> R
             "token_env: GITHUB_TOKEN\n  merge_method: squash",
         ),
         (
-            "./agents/delivery-agent.yaml",
-            "./agents/delivery-agent.yaml\n  - ./agents/delivery-agent.yaml",
+            "./agents/orchestrator.yaml",
+            "./agents/orchestrator.yaml\n  - ./agents/orchestrator.yaml",
         ),
         ("./var/verkstad.sqlite3", "./var/workspaces/leaked.sqlite3"),
         ("listen: 127.0.0.1:7411", "listen: localhost:7411"),
@@ -389,11 +389,11 @@ fn configuration_rejects_invalid_references_types_and_weakened_acceptance() -> R
         assert!(LoadedConfig::load(&path).is_err(), "{source}");
     }
     fs::write(&workflow_path, workflow)?;
-    let agent_file = dir.path().join("agents/delivery-agent.yaml");
+    let agent_file = dir.path().join("agents/orchestrator.yaml");
     let agent = fs::read_to_string(&agent_file)?;
     for (source, replacement) in [
-        ("id: delivery-agent\n", ""),
-        ("id: delivery-agent", "id: renamed"),
+        ("id: orchestrator\n", ""),
+        ("id: orchestrator", "id: renamed"),
         ("profile: codex", "profile: missing"),
         ("./prompts/delivery.md", "./absent"),
         ("skills: [", "mystery: true\nskills: ["),
@@ -404,29 +404,29 @@ fn configuration_rejects_invalid_references_types_and_weakened_acceptance() -> R
     fs::write(&agent_file, agent)?;
 
     let mut config: Config = read_yaml(&path)?;
-    config.agents.push("./agents/researcher.yaml".into());
+    config.agents.push("./agents/extra-agent.yaml".into());
     fs::write(&path, serde_saphyr::to_string(&config)?)?;
-    let researcher_file = dir.path().join("agents/researcher.yaml");
-    let code = fs::read_to_string(dir.path().join("agents/code-agent.yaml"))?;
+    let researcher_file = dir.path().join("agents/extra-agent.yaml");
+    let code = fs::read_to_string(dir.path().join("agents/worker.yaml"))?;
     fs::write(&researcher_file, &code)?;
     assert!(
         LoadedConfig::load(&path)
             .unwrap_err()
             .to_string()
-            .contains("duplicate agent ID code-agent")
+            .contains("duplicate agent ID worker")
     );
     fs::write(
         &researcher_file,
         format!(
             "{}\nmodel: sonnet\nreasoning: high\n",
-            code.replace("id: code-agent", "id: researcher")
+            code.replace("id: worker", "id: extra-agent")
         ),
     )?;
     let loaded = LoadedConfig::load(&path)?;
-    assert_eq!(loaded.roles.len(), 4);
-    assert_eq!(loaded.roles["researcher"].model.as_deref(), Some("sonnet"));
+    assert_eq!(loaded.roles.len(), 5);
+    assert_eq!(loaded.roles["extra-agent"].model.as_deref(), Some("sonnet"));
     assert_eq!(
-        loaded.roles["researcher"].reasoning.as_deref(),
+        loaded.roles["extra-agent"].reasoning.as_deref(),
         Some("high")
     );
     Ok(())
@@ -438,7 +438,7 @@ fn snapshots_keep_instruction_bytes_and_reload_refuses_restart_only_changes() ->
     let path = dir.path().join("verkstad.yaml");
     write_defaults(&path, crate::config::SourceType::Linear, None, None)?;
     let loaded = LoadedConfig::load(&path)?;
-    let role_path = loaded.roles["code-agent"].instructions_file.clone();
+    let role_path = loaded.roles["worker"].instructions_file.clone();
     fs::write(&role_path, "Updated agent instructions")?;
     fs::write(
         &path,

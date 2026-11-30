@@ -1,5 +1,5 @@
-id: review-agent
-description: Review a change against its issue and report blocking findings.
+id: reviewer
+description: Review the change against its issue and report blocking findings or readiness.
 profile: codex
 instructions_file: ./skills/independent-review/SKILL.md
 skills: [./skills/github-delivery, ./skills/linear-issue, ./skills/independent-review]

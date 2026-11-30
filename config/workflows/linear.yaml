@@ -17,4 +17,4 @@ source:
       - any:
           - {field: label_name, op: eq, value: agent-ready}
           - {field: priority, op: eq, value: 1}
-orchestrator: delivery-agent
+orchestrator: orchestrator

@@ -90,7 +90,7 @@ async fn codex_chatgpt_shares_atomic_refreshes_across_supervisor_restart() -> Re
         .pop()
         .context("recover ChatGPT turn")?;
     assert_eq!(first.codex_auth.as_ref(), Some(&login));
-    run_turn(&coord, &cfg, &env, &first, &output, Some("delivery-agent")).await?;
+    run_turn(&coord, &cfg, &env, &first, &output, Some("orchestrator")).await?;
     let rotated = fs::read_to_string(&auth)?;
     assert!(rotated.contains("rotated-access-token"));
     let files = first.workspace_path.join("jobs").join(&first.id);

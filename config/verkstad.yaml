@@ -19,9 +19,10 @@ profiles:
   - ./profiles/claude.yaml
 
 agents:
-  - ./agents/delivery-agent.yaml
-  - ./agents/code-agent.yaml
-  - ./agents/review-agent.yaml
+  - ./agents/orchestrator.yaml
+  - ./agents/researcher.yaml
+  - ./agents/worker.yaml
+  - ./agents/reviewer.yaml
 
 mcp_servers:
   linear:

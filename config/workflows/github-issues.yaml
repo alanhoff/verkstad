@@ -9,4 +9,4 @@ source:
   filter:
     all:
       - {field: label, op: eq, value: agent-ready}
-orchestrator: delivery-agent
+orchestrator: orchestrator
