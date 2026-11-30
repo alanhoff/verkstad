@@ -48,6 +48,9 @@ enum Request {
         #[serde(default = "default_columns")]
         columns: u16,
     },
+    CopyPreflight {
+        attempt: Uuid,
+    },
     Import {
         issue: Uuid,
         operation: Uuid,
@@ -207,6 +210,21 @@ impl Socket {
                         }
                         return Ok(());
                     }
+                    Ok(Request::CopyPreflight { attempt }) => {
+                        let response = match tokio::time::timeout(
+                            Duration::from_secs(10),
+                            crate::runtime::copy_target::preflight(store, attempt),
+                        )
+                        .await
+                        {
+                            Ok(Ok(report)) => Response::Report(report),
+                            Ok(Err(error)) => Response::Error(env.redact(&format!("{error:#}"))),
+                            Err(_) => Response::Error("copy target preflight timed out".into()),
+                        };
+                        stream.write_all(&serde_json::to_vec(&response)?).await?;
+                        stream.shutdown().await?;
+                        return Ok(());
+                    }
                     Ok(Request::Import {
                         issue,
                         operation,
@@ -337,6 +355,7 @@ impl Socket {
                             Request::Control { .. } => unreachable!(),
                             Request::Follow { .. } => unreachable!(),
                             Request::Shell { .. } => unreachable!(),
+                            Request::CopyPreflight { .. } => unreachable!(),
                             Request::Import { .. } => unreachable!(),
                             Request::ExportTree { .. } => unreachable!(),
                             Request::ImportReceipt { .. } => unreachable!(),

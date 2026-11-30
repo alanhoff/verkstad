@@ -14,6 +14,21 @@ pub struct Sandbox {
     pub config: SandboxConfig,
 }
 
+#[cfg(test)]
+mod copy_helper_tests {
+    #[test]
+    fn workflow_mounts_cannot_shadow_copy_helper() {
+        for path in [
+            "/usr/local/bin/verkstad-copy-helper",
+            "/usr/local/bin",
+            "/usr/local/bin/verkstad-copy-helper/child",
+        ] {
+            assert!(super::target_path(path).is_err(), "accepted {path}");
+        }
+        assert!(super::target_path("/mnt/data").is_ok());
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxConfig {
@@ -73,6 +88,7 @@ fn target_path(target: &str) -> Result<&Path> {
         "/home/verkstad",
         "/usr/local/bin/verkstad-stdin",
         "/usr/local/bin/verkstad-shell-helper",
+        "/usr/local/bin/verkstad-copy-helper",
         "/run/verkstad/shell-receipts",
         "/run/verkstad-setup",
         "/dev",
