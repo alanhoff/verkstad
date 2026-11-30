@@ -18,6 +18,7 @@ use std::{
         unix::{
             fs::{MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
+            process::CommandExt,
         },
     },
     path::{Component, Path},
@@ -371,6 +372,59 @@ fn copy(root: &File, operation: Operation) -> Result<serde_json::Value> {
         }
     }
 }
+
+/// An optional job entrypoint: consume and remove the one-use configuration,
+/// complete the handoff, then start the provider with its prompt on stdin.
+/// No current JobSpec selects this mode.
+fn bootstrap(args: &[std::ffi::OsString]) -> Result<()> {
+    ensure!(
+        args.len() >= 3,
+        "bootstrap requires config, prompt and provider"
+    );
+    let config_path = Path::new(&args[0]);
+    ensure!(
+        config_path.is_absolute() && config_path.canonicalize()? == config_path,
+        "bootstrap config must be canonical"
+    );
+    let parent = config_path
+        .parent()
+        .context("bootstrap config parent missing")?;
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    ensure!(
+        parent_meta.is_dir()
+            && parent_meta.uid() == rustix::process::geteuid().as_raw()
+            && parent_meta.mode() & 0o077 == 0,
+        "bootstrap directory must be private"
+    );
+    let mut file = File::from(unix::open(
+        config_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.nlink() == 1
+            && meta.mode() & 0o077 == 0,
+        "bootstrap config must be private"
+    );
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(4097)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 4096, "bootstrap config exceeds limit");
+    let config: Handoff = serde_json::from_slice(&bytes)?;
+    std::fs::remove_file(config_path)?;
+    // The provider cannot start until the one-use FD handoff is acknowledged.
+    handoff(config)?;
+    let prompt = File::open(&args[1]).context("open provider prompt")?;
+    rustix::stdio::dup2_stdin(&prompt)?;
+    Err(std::process::Command::new(&args[2])
+        .args(&args[3..])
+        .exec()
+        .into())
+}
 fn run() -> Result<()> {
     let mut input = BufReader::new(io::stdin().lock());
     match std::env::args().nth(1).as_deref() {
@@ -393,6 +447,22 @@ fn run() -> Result<()> {
             println!("{}", json!({"event":"result","result":result}));
             Ok(())
         }
+        Some("rendezvous") => {
+            let config: Publisher = line(&mut input, 4096)?;
+            let (root, mut stream) = accept(&config)?;
+            // This mode retains the descriptor but accepts no copy operation.
+            stream.write_all(b"A")?;
+            println!("{}", json!({"event":"ready"}));
+            io::stdout().flush()?;
+            let request: serde_json::Value = line(&mut input, 4096)?;
+            ensure!(
+                request == json!({"type":"close"}),
+                "rendezvous accepts only close"
+            );
+            drop(root);
+            Ok(())
+        }
+        Some("bootstrap") => bootstrap(&std::env::args_os().skip(2).collect::<Vec<_>>()),
         _ => bail!("internal helper requires a mode"),
     }
 }

@@ -254,3 +254,111 @@ fn provider_image_contains_unprivileged_copy_helper() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn bootstrap_waits_for_authenticated_handoff_before_running_provider() -> Result<()> {
+    use std::time::{Duration, Instant};
+    for invalid_session in [false, true] {
+        let temp = tempfile::tempdir()?;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
+        let root = temp.path().join("root");
+        fs::create_dir(&root)?;
+        let socket = temp.path().join("socket");
+        let config = temp.path().join("bootstrap.json");
+        let prompt = temp.path().join("prompt");
+        let marker = temp.path().join("provider-ran");
+        fs::write(&prompt, b"provider input")?;
+        let session = Uuid::new_v4();
+        let secret = "ab".repeat(32);
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        fs::write(
+            &config,
+            serde_json::to_vec(
+                &json!({"socket":socket,"root":root,"session":session,"secret":secret,"publisher_uid":uid}),
+            )?,
+        )?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+        let mut sender = Command::new(env!("CARGO_BIN_EXE_verkstad-copy-helper"))
+            .args([
+                "bootstrap",
+                config.to_str().unwrap(),
+                prompt.to_str().unwrap(),
+                "/bin/sh",
+                "-c",
+                "cat > \"$1\"",
+                "probe",
+                marker.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let start = Instant::now();
+        while config.exists() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ensure!(
+            !config.exists() && !marker.exists(),
+            "provider started before handoff or config was not consumed"
+        );
+        let stat = fs::read_to_string(format!("/proc/{}/stat", sender.id()))?;
+        let sender_start: u64 = stat
+            .rsplit_once(") ")
+            .context("stat")?
+            .1
+            .split_whitespace()
+            .nth(19)
+            .context("start")?
+            .parse()?;
+        let meta = fs::metadata(&root)?;
+        let mut publisher = Command::new(env!("CARGO_BIN_EXE_verkstad-copy-helper"))
+            .arg("rendezvous")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut input = publisher.stdin.take().context("publisher stdin")?;
+        let mut output = BufReader::new(publisher.stdout.take().context("publisher stdout")?);
+        send(
+            &mut input,
+            json!({"socket":socket,"session":if invalid_session {Uuid::new_v4()} else {session},"secret":secret,"sender_pid":sender.id(),"sender_start":sender_start,"sender_uid":uid,"sender_gid":gid,"root_dev":meta.dev(),"root_ino":meta.ino()}),
+        )?;
+        ensure!(
+            receive(&mut output)?["event"] == "listening",
+            "not listening"
+        );
+        if invalid_session {
+            ensure!(receive(&mut output).is_err(), "wrong session accepted");
+            ensure!(
+                !publisher.wait()?.success(),
+                "wrong session publisher succeeded"
+            );
+            ensure!(
+                !sender.wait()?.success(),
+                "provider started after failed authentication"
+            );
+            ensure!(!marker.exists(), "provider ran after failed authentication");
+        } else {
+            ensure!(
+                receive(&mut output)?["event"] == "ready",
+                "rendezvous failed"
+            );
+            ensure!(sender.wait()?.success(), "provider failed");
+            ensure!(
+                fs::read(&marker)? == b"provider input",
+                "provider received wrong prompt"
+            );
+            ensure!(
+                publisher.try_wait()?.is_none(),
+                "descriptor holder exited with provider"
+            );
+            send(&mut input, json!({"type":"close"}))?;
+            ensure!(
+                publisher.wait()?.success(),
+                "descriptor holder failed to close"
+            );
+        }
+    }
+    Ok(())
+}
