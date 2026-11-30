@@ -49,6 +49,8 @@ struct Launch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile_auth: Option<ProfileAuth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_auth: Option<ChatgptDirectory>,
 }
 
@@ -304,15 +306,13 @@ fn gitconfig(cfg: &LoadedConfig, env: &Environment, token: &str) -> Result<Strin
 
 async fn materialize(
     coord: &Coordinator,
-    cfg: &LoadedConfig,
-    pinned: &LoadedConfig,
+    (cfg, pinned, profile_config): (&LoadedConfig, &LoadedConfig, &LoadedConfig),
     env: &Environment,
     a: &Attempt,
     ws: &Workspace,
     now: i64,
 ) -> Result<Option<(Launch, PreparedWorkspace, Profile)>> {
-    let mut profile = cfg
-        .main
+    let mut profile = profile_config
         .profiles
         .get(&a.profile_id)
         .context("bound profile is missing")?
@@ -343,7 +343,7 @@ async fn materialize(
             pinned,
             &a.agent_id,
             &profile,
-            &run.session.id,
+            (&run.session.id, run.profile_home.as_deref()),
             job,
             run.persistent_home,
         )?;
@@ -358,8 +358,8 @@ async fn materialize(
         .as_ref()
         .map(|sandbox| sandbox.config.setup.as_slice())
         .unwrap_or_default();
-    let image = if scripts.is_empty() {
-        coord.engine.provider_image(&profile.image).await?
+    let image = if scripts.is_empty() && profile.plugins.is_empty() {
+        (coord.engine.provider_image(&profile.image).await?, None)
     } else {
         let Some(image) =
             sandbox::prepare(coord, (cfg, pinned), env, (a, ws), &profile, scripts, now).await?
@@ -368,20 +368,39 @@ async fn materialize(
         };
         image
     };
+    let instructions = profile
+        .agents_md
+        .as_ref()
+        .map(|path| {
+            profile_config
+                .assets
+                .get(path)
+                .map(Vec::as_slice)
+                .context("missing profile instructions")
+        })
+        .transpose()?;
     cleanup::track(&coord.store, a, profile.provider).await?;
-    create_launch(&coord.store, (cfg, pinned, profile), env, a, ws, now, image)
-        .await
-        .map(Some)
+    create_launch(
+        &coord.store,
+        (cfg, pinned, profile, instructions),
+        env,
+        a,
+        ws,
+        now,
+        image,
+    )
+    .await
+    .map(Some)
 }
 
 async fn create_launch(
     store: &Store,
-    (cfg, pinned, mut profile): (&LoadedConfig, &LoadedConfig, Profile),
+    (cfg, pinned, mut profile, global): (&LoadedConfig, &LoadedConfig, Profile, Option<&[u8]>),
     env: &Environment,
     a: &Attempt,
     ws: &Workspace,
     now: i64,
-    image: ProviderImage,
+    (image, profile_home): (ProviderImage, Option<String>),
 ) -> Result<(Launch, PreparedWorkspace, Profile)> {
     let job: Uuid = a.id.parse()?;
     ensure!(
@@ -391,8 +410,13 @@ async fn create_launch(
     let agent = &pinned.roles[&a.agent_id];
     profile.model = agent.model.clone().or(profile.model);
     profile.reasoning = agent.reasoning.clone().or(profile.reasoning);
-    let instructions = ws.instruction_hash(pinned, &a.agent_id)?;
-    let hash = sha256(&serde_json::to_vec(&(instructions, &profile, &image.id))?);
+    let instructions = Workspace::instruction_hash(pinned, &a.agent_id)?;
+    let hash = sha256(&serde_json::to_vec(&(
+        instructions,
+        global.map(sha256),
+        &profile,
+        &image.id,
+    ))?);
     let selected = session(store, ws, a, &profile, hash).await?;
     let argv = providers::prepare(
         &profile,
@@ -402,7 +426,17 @@ async fn create_launch(
         &agent.mcp_servers,
         &cfg.main.gateway.container_url,
     )?;
-    let workspace = ws.prepare(pinned, &a.agent_id, &profile, &selected.id, job, true)?;
+    if let Some(bytes) = global {
+        ws.stage_global_instructions(profile.provider, job, bytes)?;
+    }
+    let workspace = ws.prepare(
+        pinned,
+        &a.agent_id,
+        &profile,
+        (&selected.id, profile_home.as_deref()),
+        job,
+        true,
+    )?;
     let prompt = brief(store, cfg, pinned, a).await?;
     let mut env_names: Vec<_> =
         configured_environment(&profile, env, workspace.environment.clone())?
@@ -423,6 +457,7 @@ async fn create_launch(
             .or(cfg.main.runtime.default_job_timeout_seconds),
         persistent_home: workspace.persistent_home,
         profile_auth: Some(profile.auth.clone()),
+        profile_home,
         codex_auth: a.codex_auth.clone(),
     };
     let attempt = a.clone();
@@ -498,8 +533,7 @@ pub(super) fn resource_limits(profile: &Profile) -> Result<(i64, i64)> {
 
 async fn launch_bound(
     coord: &Coordinator,
-    cfg: &LoadedConfig,
-    pinned: &LoadedConfig,
+    (cfg, pinned, profile_config): (&LoadedConfig, &LoadedConfig, &LoadedConfig),
     env: &Environment,
     a: &Attempt,
     now: i64,
@@ -510,12 +544,16 @@ async fn launch_bound(
         "workspace does not match issue admission"
     );
     let Some((run, mut prepared, profile)) =
-        materialize(coord, cfg, pinned, env, a, &ws, now).await?
+        materialize(coord, (cfg, pinned, profile_config), env, a, &ws, now).await?
     else {
         return Ok(());
     };
     let workflow_mounts = if let Some(sandbox) = &pinned.workflows[&a.workflow_id].sandbox {
-        sandbox.config.validate_volumes(&cfg.main, env.file())?;
+        sandbox.config.validate_volumes(
+            &cfg.main,
+            cfg.profiles.values().chain(std::iter::once(&profile)),
+            env.file(),
+        )?;
         sandbox.config.volumes.clone()
     } else {
         Vec::new()
@@ -523,7 +561,8 @@ async fn launch_bound(
     let token = gateway_token(&coord.store, &a.id).await?;
     let metadata = std::fs::metadata(&ws.root)?;
     if let Some(directory) = &run.codex_auth {
-        ws.stage_chatgpt(directory, &run.session.id, a.id.parse()?, metadata.uid())
+        let home = run.profile_home.as_deref().unwrap_or(&run.session.id);
+        ws.stage_chatgpt(directory, home, a.id.parse()?, metadata.uid())
             .with_context(|| format!(
                 "ChatGPT login unavailable for profile {}; stop the supervisor and run verkstad profile login {}",
                 a.profile_id, a.profile_id
@@ -579,7 +618,20 @@ pub async fn launch(
         Some(crate::config::snapshots::revision(&coord.store, &a.config_revision).await?)
     };
     let pinned = bound.as_ref().unwrap_or(cfg);
-    if let Err(error) = launch_bound(coord, cfg, pinned, env, a, now).await {
+    let profile_bound = if let Some(revision) = a.profile_revision.as_deref()
+        && revision != cfg.hash
+        && revision != pinned.hash
+    {
+        Some(crate::config::snapshots::revision(&coord.store, revision).await?)
+    } else {
+        None
+    };
+    let profile_config = if a.profile_revision.as_deref() == Some(pinned.hash.as_str()) {
+        pinned
+    } else {
+        profile_bound.as_ref().unwrap_or(cfg)
+    };
+    if let Err(error) = launch_bound(coord, (cfg, pinned, profile_config), env, a, now).await {
         if sandbox::needs_recovery(coord, a).await? {
             return Err(error);
         }
@@ -591,15 +643,16 @@ pub async fn launch(
             return Err(error);
         }
         let message = redacted(env, cfg, &format!("prepare or launch provider: {error:#}"));
+        let pause_issue = error.is::<sandbox::PluginSetupFailure>();
         sandbox::interrupt(coord, cfg, a, &message).await?;
         admission::confirm_exit(
             &coord.store,
             &a.id,
-            &json!({"never_started":true,"error":message}),
+            &json!({"never_started":true,"error":message,"pause_issue":pause_issue}),
             now,
         )
         .await?;
-        finish::failed_launch(&coord.store, cfg, a, &message, now).await?;
+        finish::failed_launch(&coord.store, cfg, a, &message, pause_issue, now).await?;
         recover_cleanup(coord, cfg).await?;
     }
     Ok(())

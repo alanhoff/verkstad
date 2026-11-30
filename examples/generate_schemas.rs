@@ -2,12 +2,13 @@ use std::{fs, path::Path};
 
 use anyhow::Result;
 use schemars::{Schema, schema_for};
-use verkstad::config::{AgentFile, Config, RoleFile, Workflow};
+use verkstad::config::{AgentFile, Config, ProfileFile, RoleFile, Workflow};
 
-fn documents() -> [(&'static str, Schema); 4] {
+fn documents() -> [(&'static str, Schema); 5] {
     [
         ("verkstad-config", schema_for!(Config)),
         ("agent-file", schema_for!(AgentFile)),
+        ("profile-file", schema_for!(ProfileFile)),
         ("role-file", schema_for!(RoleFile)),
         ("workflow", schema_for!(Workflow)),
     ]

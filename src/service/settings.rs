@@ -33,7 +33,7 @@ fn open(
     mut selected: impl FnMut(&str) -> bool,
 ) -> Result<Sources> {
     cfg.validate_environment(env)?;
-    for profile in cfg.main.profiles.values() {
+    for profile in cfg.profiles.values() {
         if let crate::config::ProfileAuth::StateDirectory { path, provider, .. } = &profile.auth {
             crate::runtime::workspace::validate_credential(path, *provider)
                 .context("invalid configured provider login")?;

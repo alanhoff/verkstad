@@ -27,6 +27,8 @@ pub struct Attempt {
     pub state: String,
     pub container_name: String,
     pub config_revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) profile_revision: Option<String>,
     pub workspace_path: PathBuf,
     pub docker_id: Option<String>,
     pub prompt: Option<String>,
@@ -39,7 +41,7 @@ pub struct Attempt {
 
 const ATTEMPT: &str = "SELECT a.id,a.issue_id,a.agent_id,a.profile_id,a.state,
     a.container_name,a.config_revision,i.workspace_path,a.docker_id,a.prompt,
-    i.workflow_id,i.owner_agent_id,a.created_at_ms,a.codex_auth_directory
+    i.workflow_id,i.owner_agent_id,a.created_at_ms,a.codex_auth_directory,a.profile_revision
     FROM attempts a JOIN issues i ON i.id=a.issue_id";
 
 fn attempt_row(row: &Row<'_>) -> rusqlite::Result<Attempt> {
@@ -60,6 +62,7 @@ fn attempt_row(row: &Row<'_>) -> rusqlite::Result<Attempt> {
         codex_auth: row
             .get::<_, Option<String>>(13)?
             .map(|dir| ChatgptDirectory(dir.into())),
+        profile_revision: row.get(14)?,
     })
 }
 
@@ -150,7 +153,6 @@ pub async fn admit_next(store: &Store, cfg: &LoadedConfig, now: i64) -> Result<O
         .max(1);
     let enabled = serde_json::to_string(&cfg.workflows.keys().collect::<Vec<_>>())?;
     let auth_directories: BTreeMap<_, _> = cfg
-        .main
         .profiles
         .iter()
         .filter(|(_, profile)| matches!(profile.auth, ProfileAuth::Chatgpt {}))
@@ -162,6 +164,7 @@ pub async fn admit_next(store: &Store, cfg: &LoadedConfig, now: i64) -> Result<O
         })
         .collect();
     let auth_directories = serde_json::to_string(&auth_directories)?;
+    let profile_revision = cfg.hash.clone();
     store.transaction(move |tx| {
         let selected = tx.query_row(
             "SELECT i.id,i.owner_agent_id,i.config_revision,i.next_step_json,role.value->>'profile',auth.value
@@ -197,9 +200,9 @@ pub async fn admit_next(store: &Store, cfg: &LoadedConfig, now: i64) -> Result<O
             params![issue, now])?;
         let job = Uuid::new_v4();
         let id = job.to_string();
-        tx.execute("INSERT INTO attempts(id,issue_id,agent_id,profile_id,prompt,config_revision,state,container_name,created_at_ms,codex_auth_directory)
-            VALUES(?1,?2,?3,?4,?5,?6,'launch_intent',?7,?8,?9)",
-            params![id,issue,agent,profile,prompt,revision,format!("verkstad-job-{}", job.simple()),now,reservation])?;
+        tx.execute("INSERT INTO attempts(id,issue_id,agent_id,profile_id,prompt,config_revision,state,container_name,created_at_ms,codex_auth_directory,profile_revision)
+            VALUES(?1,?2,?3,?4,?5,?6,'launch_intent',?7,?8,?9,?10)",
+            params![id,issue,agent,profile,prompt,revision,format!("verkstad-job-{}", job.simple()),now,reservation,profile_revision])?;
         tx.execute("INSERT INTO workspace_claims(issue_id,attempt_id,acquired_at_ms) VALUES(?,?,?)", params![issue,id,now])?;
         event(tx, &issue, "turn_admitted", json!({"attempt_id":id,"agent_id":agent,"selected_by":selected_by}), now)?;
         Ok(Some(tx.query_row(&format!("{ATTEMPT} WHERE a.id=?1"), [id], attempt_row)?))
@@ -357,6 +360,7 @@ pub async fn retire_unstarted(store: &Store, id: &str, now: i64) -> Result<()> {
 /// How a finished turn ended, for the issue's next brief.
 pub struct Ended {
     pub succeeded: bool,
+    pub pause_issue: bool,
     /// One sentence naming the outcome and where its output is.
     pub summary: String,
     /// Backoff bounds for consecutive failed turns, in seconds.
@@ -410,6 +414,17 @@ pub async fn finalize(store: &Store, id: &str, ended: Ended, now: i64) -> Result
             release(tx, &a, now)?;
             if control.is_some() {
                 return waits::finish_control(tx, &a.issue_id, now);
+            }
+            if ended.pause_issue {
+                let retry = Declared {
+                    attempt: a.id,
+                    step: Step::NextTurn { agent: Some(a.agent_id), prompt: a.prompt },
+                };
+                tx.execute(
+                    "UPDATE issues SET state='paused',ready_at_ms=NULL,next_step_json=?2,wake_reason=?3,updated_at_ms=?4 WHERE id=?1",
+                    params![a.issue_id, serde_json::to_string(&retry)?, ended.summary, now],
+                )?;
+                return Ok(());
             }
             if !ended.succeeded {
                 let failures: i64 = tx.query_row(

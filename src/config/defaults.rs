@@ -19,7 +19,7 @@ pub struct InitTeam {
 }
 
 const SAMPLE: &str = include_str!("../../config/verkstad.yaml");
-const LINEAR_SKILL: &str = "templates/skills/linear-issue/SKILL.md";
+const LINEAR_SKILL: &str = "agents/skills/linear-issue/SKILL.md";
 
 const AGENT_FILES: &[(&str, &str)] = &[
     (
@@ -38,6 +38,18 @@ const AGENT_FILES: &[(&str, &str)] = &[
 
 const FILES: &[(&str, &str)] = &[
     (
+        "profiles/codex.yaml",
+        include_str!("../../config/profiles/codex.yaml"),
+    ),
+    (
+        "profiles/claude.yaml",
+        include_str!("../../config/profiles/claude.yaml"),
+    ),
+    (
+        "profiles/workspace.md",
+        include_str!("../../config/profiles/workspace.md"),
+    ),
+    (
         "agents/prompts/delivery.md",
         include_str!("../../config/agents/prompts/delivery.md"),
     ),
@@ -46,16 +58,12 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../config/agents/prompts/code-change.md"),
     ),
     (
-        "templates/AGENTS.md",
-        include_str!("../../config/templates/AGENTS.md"),
+        "agents/skills/github-delivery/SKILL.md",
+        include_str!("../../config/agents/skills/github-delivery/SKILL.md"),
     ),
     (
-        "templates/skills/github-delivery/SKILL.md",
-        include_str!("../../config/templates/skills/github-delivery/SKILL.md"),
-    ),
-    (
-        "templates/skills/independent-review/SKILL.md",
-        include_str!("../../config/templates/skills/independent-review/SKILL.md"),
+        "agents/skills/independent-review/SKILL.md",
+        include_str!("../../config/agents/skills/independent-review/SKILL.md"),
     ),
 ];
 
@@ -165,7 +173,7 @@ pub fn write_defaults(
     if source == SourceType::Linear {
         files.push((
             base.join(LINEAR_SKILL),
-            include_str!("../../config/templates/skills/linear-issue/SKILL.md").to_owned(),
+            include_str!("../../config/agents/skills/linear-issue/SKILL.md").to_owned(),
         ));
     }
     files.push((

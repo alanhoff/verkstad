@@ -9,7 +9,7 @@ use crate::{
     domain::sha256,
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 const HOME_DIRECTORIES: &[&str] = &[".cache", ".npm", ".local", ".cargo", ".rustup"];
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct JobMount {
     pub(super) source: PathBuf,
     pub(super) target: String,
@@ -61,8 +61,21 @@ impl JobMount {
                     (provider, [file]) if *file == native::credential_file(provider) => {
                         (inputs.join("credential").join(file), false, true)
                     }
-                    (provider, [file]) if *file == shared_instructions_filename(provider) => {
+                    (provider, [file]) if *file == global_instructions_filename(provider) => {
                         (inputs.join(file), false, true)
+                    }
+                    (provider, [dir]) if *dir == native::transcript_directory(provider) => {
+                        let session = source
+                            .parent()
+                            .and_then(Path::file_name)
+                            .and_then(|name| name.to_str())
+                            .filter(|name| valid_context(name))
+                            .context("invalid provider transcript mount source")?;
+                        (
+                            private.join("state").join(name).join(session).join(dir),
+                            true,
+                            false,
+                        )
                     }
                     (Provider::Claude, ["skills"]) => (inputs.join("skills"), true, true),
                     _ => bail!("unsupported provider-state mount target"),
@@ -113,7 +126,7 @@ pub(crate) fn validate_credential(path: &Path, provider: Provider) -> Result<()>
     native::import_credential(path, provider).map(drop)
 }
 
-fn shared_instructions_filename(provider: Provider) -> &'static str {
+fn global_instructions_filename(provider: Provider) -> &'static str {
     match provider {
         Provider::Codex => "AGENTS.md",
         Provider::Claude => "CLAUDE.md",
@@ -130,30 +143,10 @@ impl Workspace {
         if workspace.private.join("seeded").try_exists()? {
             return Ok(workspace);
         }
-        for name in [
-            "skills",
-            "repos",
-            "jobs",
-            "state",
-            "session-archive",
-            "artifacts",
-        ] {
+        for name in ["repos", "jobs", "state", "session-archive", "artifacts"] {
             files::directory(&workspace.root, Path::new(name), true)?;
         }
-        let template = &cfg.main.workspace_templates;
-        files::seed(
-            &workspace.root,
-            Path::new("AGENTS.md"),
-            cfg.assets
-                .get(&template.agents_md)
-                .context("missing shared instructions")?,
-        )?;
         files::seed(&workspace.root, Path::new("scratchpad.md"), b"")?;
-        for (src, bytes) in &cfg.assets {
-            if let Ok(rel) = src.strip_prefix(&template.skills_directory) {
-                files::seed(&workspace.root, &Path::new("skills").join(rel), bytes)?;
-            }
-        }
         files::write(&workspace.private, Path::new("seeded"), cfg.hash.as_bytes())?;
         Ok(workspace)
     }
@@ -198,18 +191,8 @@ impl Workspace {
         Ok(())
     }
 
-    fn skills(&self, cfg: &LoadedConfig, role: &str) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    fn skills(cfg: &LoadedConfig, role: &str) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
         let mut skills = BTreeMap::new();
-        files::walk(&self.root, Path::new("skills"), &mut |rel, kind| {
-            if !kind.is_dir() {
-                ensure!(kind.is_file(), "shared skill asset must be a regular file");
-                skills.insert(
-                    rel.strip_prefix("skills")?.to_owned(),
-                    files::read(&self.root, rel)?,
-                );
-            }
-            Ok(())
-        })?;
         for src in &cfg.roles.get(role).context("unknown role")?.skills {
             let skill = Path::new(
                 src.file_name()
@@ -219,7 +202,7 @@ impl Workspace {
                 if let Ok(rel) = path.strip_prefix(src) {
                     let target = skill.join(rel);
                     if let Some(prior) = skills.insert(target, bytes.clone()) {
-                        ensure!(prior == *bytes, "role skill conflicts with a shared skill");
+                        ensure!(prior == *bytes, "agent skills have conflicting files");
                     }
                 }
             }
@@ -227,16 +210,40 @@ impl Workspace {
         Ok(skills)
     }
 
-    pub(crate) fn instruction_hash(&self, cfg: &LoadedConfig, role: &str) -> Result<String> {
+    pub(super) fn instruction_hash(cfg: &LoadedConfig, role: &str) -> Result<String> {
         let selected = cfg.roles.get(role).context("unknown role")?;
-        let skills: BTreeMap<_, _> = self
-            .skills(cfg, role)?
+        let skills: BTreeMap<_, _> = Self::skills(cfg, role)?
             .into_iter()
             .map(|(p, b)| (p, sha256(&b)))
             .collect();
-        let inputs = json!({"shared":sha256(&files::read(&self.root,Path::new("AGENTS.md"))?),
-            "agent":selected,"system":sha256(&cfg.assets[&selected.instructions_file]),"skills":skills});
+        let inputs = json!({"agent":selected,
+            "system":sha256(&cfg.assets[&selected.instructions_file]),"skills":skills});
         Ok(sha256(&serde_json::to_vec(&inputs)?))
+    }
+
+    pub(super) fn provider_home(&self, provider: Provider, id: &str) -> Result<JobMount> {
+        files::name(id)?;
+        let relative = Path::new("state").join(provider.name()).join(id);
+        files::directory(&self.root, &relative, true)?;
+        Ok(JobMount {
+            source: files::directory(&self.private, &relative, true)?,
+            target: format!("/workspace/state/{}/{id}", provider.name()),
+            read_only: false,
+        })
+    }
+
+    pub(super) fn stage_global_instructions(
+        &self,
+        provider: Provider,
+        attempt: Uuid,
+        bytes: &[u8],
+    ) -> Result<()> {
+        files::immutable(
+            &self.private,
+            &job(attempt).join(global_instructions_filename(provider)),
+            bytes,
+        )?;
+        Ok(())
     }
 
     pub fn prepare(
@@ -244,24 +251,32 @@ impl Workspace {
         cfg: &LoadedConfig,
         role: &str,
         profile: &Profile,
-        context_id: &str,
+        (context_id, profile_home): (&str, Option<&str>),
         attempt: Uuid,
         with_home: bool,
     ) -> Result<PreparedWorkspace> {
         let selected = cfg.roles.get(role).context("unknown role")?;
         let provider = profile.provider;
-        files::name(context_id)?;
-        let prefix = format!("/workspace/state/{}/{context_id}", provider.name());
-        let state_rel = Path::new(prefix.strip_prefix("/workspace/").unwrap());
-        let state = files::directory(&self.private, state_rel, true)?;
-        files::directory(&self.root, state_rel, true)?;
+        let home = self.provider_home(provider, profile_home.unwrap_or(context_id))?;
+        let state = home.source.clone();
+        let prefix = home.target.clone();
         let job = job(attempt);
         files::directory(&self.root, &job, true)?;
-        let mut mounts = vec![JobMount {
-            source: state.clone(),
-            target: prefix.clone(),
-            read_only: false,
-        }];
+        let mut mounts = vec![home];
+        if profile_home.is_some() {
+            files::name(context_id)?;
+            let transcript = native::transcript_directory(provider);
+            let relative = Path::new("state")
+                .join(provider.name())
+                .join(context_id)
+                .join(transcript);
+            files::directory(&state, Path::new(transcript), true)?;
+            mounts.push(JobMount {
+                source: files::directory(&self.private, &relative, true)?,
+                target: format!("{prefix}/{transcript}"),
+                read_only: false,
+            });
+        }
         let home = if with_home {
             HOME_DIRECTORIES
                 .iter()
@@ -285,45 +300,37 @@ impl Workspace {
         if let Some(home) = home {
             mounts.extend(home);
         }
-        let shared = files::read(&self.root, Path::new("AGENTS.md"))?;
-        let instruction = shared_instructions_filename(provider);
-        let (home_var, bytes, skills_target) = match provider {
-            Provider::Codex => (
-                "CODEX_HOME",
-                shared,
-                "/home/verkstad/.agents/skills".to_owned(),
-            ),
-            Provider::Claude => (
-                "CLAUDE_CONFIG_DIR",
-                b"@/workspace/AGENTS.md\n".to_vec(),
-                format!("{prefix}/skills"),
-            ),
-        };
         let mut env = BTreeMap::from([
             ("HOME".to_owned(), "/home/verkstad".to_owned()),
-            (home_var.to_owned(), prefix.clone()),
+            (provider.home_variable().to_owned(), prefix.clone()),
         ]);
         if provider == Provider::Claude {
             env.insert("CLAUDE_CODE_TMPDIR".into(), format!("{prefix}/tmp"));
         }
-        // Validate mount points within the writable state tree before handing them to Docker.
-        files::seed(&state, Path::new(instruction), b"")?;
+        let instruction = global_instructions_filename(provider);
+        let source = self.private.join(job.join(instruction));
+        if source.try_exists()? {
+            files::seed(&state, Path::new(instruction), b"")?;
+            mounts.push(JobMount {
+                source,
+                target: format!("{prefix}/{instruction}"),
+                read_only: true,
+            });
+        }
         if provider == Provider::Codex {
             native::remove_file_if_any(&state, "AGENTS.override.md")?;
         }
-        let source = files::immutable(&self.private, &job.join(instruction), &bytes)?;
-        mounts.push(JobMount {
-            source,
-            target: format!("{prefix}/{instruction}"),
-            read_only: true,
-        });
         let src = files::directory(&self.private, &job.join("skills"), true)?;
-        for (key, bytes) in self.skills(cfg, role)? {
+        for (key, bytes) in Self::skills(cfg, role)? {
             files::immutable(&src, &key, &bytes)?;
         }
-        if provider == Provider::Claude {
-            files::directory(&state, Path::new("skills"), true)?;
-        }
+        let skills_target = match provider {
+            Provider::Codex => "/home/verkstad/.agents/skills".to_owned(),
+            Provider::Claude => {
+                files::directory(&state, Path::new("skills"), true)?;
+                format!("{prefix}/skills")
+            }
+        };
         mounts.push(JobMount {
             source: src,
             target: skills_target,

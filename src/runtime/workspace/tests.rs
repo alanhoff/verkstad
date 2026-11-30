@@ -80,7 +80,7 @@ fn workspace() -> Result<(tempfile::TempDir, LoadedConfig, Workspace)> {
 fn chatgpt_stages_the_session_link_and_scrubs_refreshed_credentials() -> Result<()> {
     let (root, mut cfg, workspace) = workspace()?;
     let login = crate::config::chatgpt::test_login(&root.path().join("db"), "codex")?;
-    let profile = cfg.main.profiles.get_mut("codex").unwrap();
+    let profile = cfg.profiles.get_mut("codex").unwrap();
     profile.auth = ProfileAuth::Chatgpt {};
     let attempt = Uuid::new_v4();
     let uid = rustix::process::geteuid().as_raw();
@@ -88,8 +88,8 @@ fn chatgpt_stages_the_session_link_and_scrubs_refreshed_credentials() -> Result<
     workspace.prepare(
         &cfg,
         "delivery-agent",
-        &cfg.main.profiles["codex"],
-        "session",
+        &cfg.profiles["codex"],
+        ("session", None),
         attempt,
         false,
     )?;
@@ -148,8 +148,8 @@ fn reject_workspace_links_and_other_issue_paths() -> Result<()> {
         ws.prepare(
             &cfg,
             "code-agent",
-            &cfg.main.profiles["claude"],
-            "../escape",
+            &cfg.profiles["claude"],
+            ("../escape", None),
             next,
             false
         )
@@ -169,7 +169,7 @@ fn saved_state_import_archive_and_resume_are_context_scoped() -> Result<()> {
         serde_json::to_vec(&json!({"claudeAiOauth":{"accessToken":secret}}))?,
     )?;
     std::fs::write(credentials.join("settings.json"), "host only")?;
-    cfg.main.profiles.get_mut("claude").unwrap().auth = ProfileAuth::StateDirectory {
+    cfg.profiles.get_mut("claude").unwrap().auth = ProfileAuth::StateDirectory {
         path: credentials,
         provider: Provider::Claude,
         strategy: CredentialStrategy::CopyCredentialFile,
@@ -180,8 +180,8 @@ fn saved_state_import_archive_and_resume_are_context_scoped() -> Result<()> {
     let prepared = ws.prepare(
         &cfg,
         "code-agent",
-        &cfg.main.profiles["claude"],
-        "ctx",
+        &cfg.profiles["claude"],
+        ("ctx", None),
         attempt,
         false,
     )?;
@@ -238,8 +238,15 @@ fn saved_state_import_archive_and_resume_are_context_scoped() -> Result<()> {
 fn private_inputs_remain_immutable_across_job_recovery() -> Result<()> {
     let (_dir, cfg, ws) = workspace()?;
     let attempt = Uuid::new_v4();
-    let profile = &cfg.main.profiles["codex"];
-    let mut prepared = ws.prepare(&cfg, "delivery-agent", profile, "ctx", attempt, false)?;
+    let profile = &cfg.profiles["codex"];
+    let mut prepared = ws.prepare(
+        &cfg,
+        "delivery-agent",
+        profile,
+        ("ctx", None),
+        attempt,
+        false,
+    )?;
     ws.stage(&mut prepared, "finite prompt", "[user]\n")?;
     for mount in &prepared.mounts {
         assert_eq!(mount.validated_source(attempt, &ws.private)?, mount.source);
@@ -257,7 +264,14 @@ fn private_inputs_remain_immutable_across_job_recovery() -> Result<()> {
     assert_eq!(std::fs::read(&source.source)?, b"finite prompt");
     // The git configuration carries the job token, so only the private copy exists.
     assert!(!ws.root.join(job(attempt)).join("gitconfig").exists());
-    let mut retried = ws.prepare(&cfg, "delivery-agent", profile, "ctx", attempt, false)?;
+    let mut retried = ws.prepare(
+        &cfg,
+        "delivery-agent",
+        profile,
+        ("ctx", None),
+        attempt,
+        false,
+    )?;
     ws.stage(&mut retried, "finite prompt", "[user]\n")?;
     assert!(
         ws.stage(&mut retried, "different prompt", "[user]\n")

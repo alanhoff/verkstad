@@ -170,7 +170,7 @@ impl Environment {
     pub fn redact_document(&self, document: &mut serde_json::Value, config: &super::LoadedConfig) {
         self.redact_values(
             document,
-            &super::credential_variables(&config.main, &config.workflows),
+            &super::credential_variables(&config.main, &config.profiles, &config.workflows),
         );
     }
 

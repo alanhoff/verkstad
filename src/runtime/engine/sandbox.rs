@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::Provider;
 use bollard::{
     models::{ContainerConfig, HealthConfig},
     query_parameters::{CommitContainerOptionsBuilder, RemoveImageOptionsBuilder},
@@ -16,6 +17,8 @@ pub(in crate::runtime) struct SetupSpec {
     pub user: String,
     pub memory_bytes: i64,
     pub nano_cpus: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_home: Option<(Provider, JobMount)>,
 }
 
 impl SetupSpec {
@@ -62,11 +65,22 @@ impl SetupSpec {
             self.memory_bytes > 0 && self.nano_cpus > 0,
             "invalid setup resource limit"
         );
-        let mut host_config = host_config(
-            vec![bind(&source, SCRIPT_TARGET, true)?],
-            Some(self.memory_bytes),
-            Some(self.nano_cpus),
-        );
+        let mut mounts = vec![bind(&source, SCRIPT_TARGET, true)?];
+        let mut env = vec![if root {
+            "HOME=/root".into()
+        } else {
+            "HOME=/home/verkstad".into()
+        }];
+        if let Some((provider, home)) = &self.profile_home {
+            let private = source
+                .parent()
+                .and_then(Path::parent)
+                .context("missing setup workspace")?;
+            let directory = home.validated_source(identity.attempt, private)?;
+            mounts.push(bind(&directory, &home.target, home.read_only)?);
+            env.push(format!("{}={}", provider.home_variable(), home.target));
+        }
+        let mut host_config = host_config(mounts, Some(self.memory_bytes), Some(self.nano_cpus));
         if root {
             // Use Docker's default container capabilities for package installation.
             host_config.cap_drop = None;
@@ -81,11 +95,7 @@ impl SetupSpec {
                 test: Some(vec!["NONE".into()]),
                 ..Default::default()
             }),
-            env: Some(vec![if root {
-                "HOME=/root".into()
-            } else {
-                "HOME=/home/verkstad".into()
-            }]),
+            env: Some(env),
             labels: Some(self.labels(identity)?.into_iter().collect()),
             tty: Some(false),
             host_config: Some(host_config),

@@ -10,12 +10,13 @@ fn chatgpt_auth_is_codex_only_and_protects_profile_storage() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("verkstad.yaml");
     write_defaults(&path, SourceType::Csv, None, None)?;
-    let mut settings: Config = read_yaml(&path)?;
-    settings.profiles.get_mut("codex").unwrap().auth = ProfileAuth::Chatgpt {};
-    fs::write(&path, serde_saphyr::to_string(&settings)?)?;
+    let profile_path = dir.path().join("profiles/codex.yaml");
+    let mut settings: ProfileFile = read_yaml(&profile_path)?;
+    settings.profile.auth = ProfileAuth::Chatgpt {};
+    fs::write(&profile_path, serde_saphyr::to_string(&settings)?)?;
     let config = LoadedConfig::load(&path)?;
     assert!(matches!(
-        config.main.profiles["codex"].auth,
+        config.profiles["codex"].auth,
         ProfileAuth::Chatgpt {}
     ));
     fs::write(
@@ -36,14 +37,14 @@ fn chatgpt_auth_is_codex_only_and_protects_profile_storage() -> Result<()> {
     };
     assert!(
         sandbox
-            .validate_volumes(&config.main, None)
+            .validate_volumes(&config.main, config.profiles.values(), None)
             .unwrap_err()
             .to_string()
             .contains("overlaps supervisor path")
     );
 
-    settings.profiles.get_mut("codex").unwrap().provider = Provider::Claude;
-    fs::write(&path, serde_saphyr::to_string(&settings)?)?;
+    settings.profile.provider = Provider::Claude;
+    fs::write(&profile_path, serde_saphyr::to_string(&settings)?)?;
     assert!(
         format!("{:#}", LoadedConfig::load(&path).unwrap_err())
             .contains("requires the Codex provider")
@@ -230,7 +231,7 @@ fn sandbox_rejects_invalid_inputs_and_protects_supervisor_paths() -> Result<()> 
             .as_ref()
             .unwrap()
             .config
-            .validate_volumes(&cfg.main, None)
+            .validate_volumes(&cfg.main, cfg.profiles.values(), None)
             .is_err()
     );
     Ok(())
@@ -346,7 +347,10 @@ fn configuration_rejects_invalid_references_types_and_weakened_acceptance() -> R
     let path = dir.path().join("verkstad.yaml");
     write_defaults(&path, crate::config::SourceType::Linear, None, None)?;
     for (source, replacement) in [
-        ("  codex:\n", "  codex: {}\n  codex:\n"),
+        (
+            "./profiles/codex.yaml",
+            "./profiles/codex.yaml\n  - ./profiles/codex.yaml",
+        ),
         (
             "token_env: GITHUB_TOKEN",
             "token_env: GITHUB_TOKEN\n  merge_method: squash",
@@ -355,7 +359,6 @@ fn configuration_rejects_invalid_references_types_and_weakened_acceptance() -> R
             "./agents/delivery-agent.yaml",
             "./agents/delivery-agent.yaml\n  - ./agents/delivery-agent.yaml",
         ),
-        ("from_env: OPENAI_API_KEY", "from_env: GITHUB_TOKEN"),
         ("./var/verkstad.sqlite3", "./var/workspaces/leaked.sqlite3"),
         ("listen: 127.0.0.1:7411", "listen: localhost:7411"),
     ] {
@@ -365,6 +368,14 @@ fn configuration_rejects_invalid_references_types_and_weakened_acceptance() -> R
         assert!(LoadedConfig::load(&path).is_err(), "{source}");
     }
     fs::write(&path, SAMPLE)?;
+    let profile_path = dir.path().join("profiles/codex.yaml");
+    let profile = fs::read_to_string(&profile_path)?;
+    fs::write(
+        &profile_path,
+        profile.replace("from_env: OPENAI_API_KEY", "from_env: GITHUB_TOKEN"),
+    )?;
+    assert!(LoadedConfig::load(&path).is_err());
+    fs::write(&profile_path, profile)?;
     let workflow_path = dir.path().join("workflows/linear.yaml");
     let workflow = include_str!("../../config/workflows/linear.yaml");
     for (source, replacement) in [
@@ -385,7 +396,7 @@ fn configuration_rejects_invalid_references_types_and_weakened_acceptance() -> R
         ("id: delivery-agent", "id: renamed"),
         ("profile: codex", "profile: missing"),
         ("./prompts/delivery.md", "./absent"),
-        ("skills: []", "skills: []\nmystery: true"),
+        ("skills: [", "mystery: true\nskills: ["),
     ] {
         fs::write(&agent_file, agent.replace(source, replacement))?;
         assert!(LoadedConfig::load(&path).is_err(), "{source}");

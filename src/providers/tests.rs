@@ -1,11 +1,20 @@
 use super::*;
-use crate::config::Config;
+use crate::config::ProfileFile;
 use serde_json::{Value, json};
 
 const SESSION: &str = "4ea66121-ae60-42dd-9b85-07a2d6ab4966";
 
-fn config() -> Config {
-    serde_saphyr::from_str(include_str!("../../config/verkstad.yaml")).unwrap()
+fn config() -> std::collections::BTreeMap<String, Profile> {
+    [
+        include_str!("../../config/profiles/codex.yaml"),
+        include_str!("../../config/profiles/claude.yaml"),
+    ]
+    .into_iter()
+    .map(|source| {
+        let ProfileFile { id, profile } = serde_saphyr::from_str(source).unwrap();
+        (id, profile)
+    })
+    .collect()
 }
 
 fn lines(events: &[Value]) -> Vec<u8> {
@@ -19,7 +28,7 @@ fn lines(events: &[Value]) -> Vec<u8> {
 
 #[test]
 fn chatgpt_selects_file_credentials_on_initial_and_resumed_invocations() -> Result<()> {
-    let mut profile = config().profiles["codex"].clone();
+    let mut profile = config()["codex"].clone();
     for resume in [None, Some(SESSION)] {
         let args = prepare(&profile, Uuid::new_v4(), resume, "", &[], "")?;
         assert!(
@@ -48,14 +57,7 @@ fn mcp_clients_use_the_turns_token_environment_variable() -> Result<()> {
     let gateway = "http://gateway.example.test:7411/";
     let endpoint = "http://gateway.example.test:7411/mcp/verkstad";
     for resume in [None, Some(SESSION)] {
-        let codex = prepare(
-            &cfg.profiles["codex"],
-            attempt,
-            resume,
-            "",
-            &servers,
-            gateway,
-        )?;
+        let codex = prepare(&cfg["codex"], attempt, resume, "", &servers, gateway)?;
         assert!(codex.windows(2).any(|v| v
             == [
                 "-c",
@@ -66,14 +68,7 @@ fn mcp_clients_use_the_turns_token_environment_variable() -> Result<()> {
                 .windows(2)
                 .any(|v| v == ["-c", &format!("mcp_servers.verkstad.url=\"{endpoint}\"")])
         );
-        let claude = prepare(
-            &cfg.profiles["claude"],
-            attempt,
-            resume,
-            "",
-            &servers,
-            gateway,
-        )?;
+        let claude = prepare(&cfg["claude"], attempt, resume, "", &servers, gateway)?;
         let argument = claude.windows(2).find(|v| v[0] == "--mcp-config").unwrap();
         let config: Value = serde_json::from_str(&argument[1])?;
         assert_eq!(
@@ -90,7 +85,7 @@ fn selected_flags_and_model_apply_on_initial_and_explicit_resume() -> Result<()>
     let cfg = config();
     let attempt = Uuid::new_v4();
     for (name, provider) in [("codex", Provider::Codex), ("claude", Provider::Claude)] {
-        let mut profile = cfg.profiles[name].clone();
+        let mut profile = cfg[name].clone();
         profile.model = Some("selected-model".into());
         profile.reasoning = Some("high".into());
         profile.pin_subagent_settings = true;

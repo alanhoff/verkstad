@@ -33,7 +33,10 @@ use uuid::Uuid;
 
 const LOGIN_LABEL: &str = "verkstad.profile-login";
 
-pub(crate) async fn profile_login(cfg: &Config, profile_id: &str) -> Result<()> {
+pub(crate) async fn profile_login(
+    cfg: &crate::config::LoadedConfig,
+    profile_id: &str,
+) -> Result<()> {
     let profile = cfg
         .profiles
         .get(profile_id)
@@ -46,11 +49,11 @@ pub(crate) async fn profile_login(cfg: &Config, profile_id: &str) -> Result<()> 
         geteuid().as_raw() != 0 && getegid().as_raw() != 0,
         "run profile login as the supervisor's non-root user"
     );
-    let storage = &cfg.storage;
+    let storage = &cfg.main.storage;
     let store = Store::open(&storage.database, &storage.workspace_root)
         .await
         .context("profile login requires exclusive access; stop the supervisor first")?;
-    let signed_in = login(cfg, &store, profile_id, profile).await;
+    let signed_in = login(&cfg.main, &store, profile_id, profile).await;
     let closed = store.close().await;
     signed_in.and(closed)
 }

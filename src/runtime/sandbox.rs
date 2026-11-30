@@ -3,7 +3,7 @@ use super::{
     coordinator::Coordinator,
     engine::{ATTEMPT_LABEL, Container, Identity, Phase, ProviderImage, SetupSpec},
     jobs::{redacted, resource_limits, retain},
-    workspace::Workspace,
+    workspace::{JobMount, Workspace},
 };
 use crate::{
     config::{Environment, LoadedConfig, Profile, SetupScript, SetupUser},
@@ -13,16 +13,24 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, Row, params, types::Type};
-use std::{collections::BTreeMap, os::unix::fs::MetadataExt};
+use std::{collections::BTreeMap, fmt, os::unix::fs::MetadataExt};
 use uuid::Uuid;
 
-const STEP: &str = "SELECT id,issue_id,base_image,ordinal,spec_json,deadline_ms,
+const STEP: &str = "SELECT id,issue_id,ordinal,spec_json,deadline_ms,
     docker_id,output_image,failure,cleaned FROM sandbox_steps";
+
+#[derive(Debug)]
+pub(super) struct PluginSetupFailure;
+
+impl fmt::Display for PluginSetupFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("profile plugin setup failed")
+    }
+}
 
 struct Step {
     id: String,
     issue_id: String,
-    base_image: String,
     ordinal: i64,
     spec: SetupSpec,
     deadline_ms: Option<i64>,
@@ -34,20 +42,19 @@ struct Step {
 
 impl Step {
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
-        let spec: String = row.get(4)?;
+        let spec: String = row.get(3)?;
         Ok(Self {
             id: row.get(0)?,
             issue_id: row.get(1)?,
-            base_image: row.get(2)?,
-            ordinal: row.get(3)?,
+            ordinal: row.get(2)?,
             spec: serde_json::from_str(&spec).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(error))
+                rusqlite::Error::FromSqlConversionFailure(3, Type::Text, Box::new(error))
             })?,
-            deadline_ms: row.get(5)?,
-            docker_id: row.get(6)?,
-            output_image: row.get(7)?,
-            failure: row.get(8)?,
-            cleaned: row.get(9)?,
+            deadline_ms: row.get(4)?,
+            docker_id: row.get(5)?,
+            output_image: row.get(6)?,
+            failure: row.get(7)?,
+            cleaned: row.get(8)?,
         })
     }
 
@@ -246,16 +253,18 @@ impl Preparation<'_> {
         profile: &Profile,
         (base_image, parent): (&str, &str),
         ordinal: i64,
-        script: &SetupScript,
         bytes: &[u8],
+        run_as: SetupUser,
+        profile_home: Option<(&str, JobMount)>,
     ) -> Result<Step> {
         let id = Uuid::new_v4();
         let metadata = std::fs::metadata(&self.ws.root)?;
-        let user = match script.run_as {
+        let user = match run_as {
             SetupUser::User => format!("{}:{}", metadata.uid(), metadata.gid()),
             SetupUser::Root => "0:0".into(),
         };
         let (memory_bytes, nano_cpus) = resource_limits(profile)?;
+        let home_id = profile_home.as_ref().map_or("", |(id, _)| *id).to_owned();
         let spec = SetupSpec {
             image: parent.into(),
             script: self.ws.setup_script(id),
@@ -263,6 +272,7 @@ impl Preparation<'_> {
             user,
             memory_bytes,
             nano_cpus,
+            profile_home: profile_home.map(|(_, home)| (profile.provider, home)),
         };
         let deadline = profile
             .job_timeout_seconds
@@ -284,10 +294,10 @@ impl Preparation<'_> {
         let step_id = id.clone();
         self.coord.store.transaction(move |tx| {
             let changed = tx.execute(
-                "INSERT INTO sandbox_steps(id,issue_id,attempt_id,base_image,ordinal,spec_json,deadline_ms)
-                 SELECT ?1,issue_id,attempt_id,?4,?5,?6,?7 FROM workspace_claims
+                "INSERT INTO sandbox_steps(id,issue_id,attempt_id,base_image,ordinal,spec_json,deadline_ms,profile_home)
+                 SELECT ?1,issue_id,attempt_id,?4,?5,?6,?7,?8 FROM workspace_claims
                  WHERE issue_id=?2 AND attempt_id=?3",
-                params![step_id, issue_id, attempt_id, base, ordinal, manifest, deadline],
+                params![step_id, issue_id, attempt_id, base, ordinal, manifest, deadline, home_id],
             )?;
             ensure!(changed == 1, "sandbox setup requires the active workspace claim");
             Ok(())
@@ -295,7 +305,6 @@ impl Preparation<'_> {
         Ok(Step {
             id,
             issue_id: self.attempt.issue_id.clone(),
-            base_image: base_image.into(),
             ordinal,
             spec,
             deadline_ms: deadline,
@@ -306,12 +315,7 @@ impl Preparation<'_> {
         })
     }
 
-    async fn advance(
-        &self,
-        step: &mut Step,
-        bytes: &[u8],
-        source: &SetupScript,
-    ) -> Result<Option<String>> {
+    async fn advance(&self, step: &mut Step, bytes: &[u8], name: &str) -> Result<Option<String>> {
         let grace = self.cfg.main.runtime.shutdown_grace_seconds;
         if step.output_image.is_some() || step.failure.is_some() {
             step.remove_container(self.coord, grace).await?;
@@ -328,7 +332,7 @@ impl Preparation<'_> {
                 .as_ref()
                 .is_some_and(|c| matches!(c.phase, Phase::Exited { .. }))
         {
-            let message = format!("sandbox setup {} timed out", source.file.display());
+            let message = format!("sandbox setup {name} timed out");
             step.fail(&self.coord.store, message.clone()).await?;
             step.remove_container(self.coord, grace).await?;
             bail!("{message}");
@@ -371,7 +375,7 @@ impl Preparation<'_> {
                         let message = redacted(
                             self.env,
                             self.cfg,
-                            &format!("start sandbox setup {}: {error:#}", source.file.display(),),
+                            &format!("start sandbox setup {name}: {error:#}"),
                         );
                         step.fail(&self.coord.store, message.clone()).await?;
                         step.remove_container(self.coord, grace).await?;
@@ -411,8 +415,7 @@ impl Preparation<'_> {
                     self.env,
                     self.cfg,
                     &format!(
-                        "sandbox setup {} exited with {code} (OOM: {oom_killed}): {error}",
-                        source.file.display(),
+                        "sandbox setup {name} exited with {code} (OOM: {oom_killed}): {error}",
                     ),
                 );
                 step.fail(&self.coord.store, message.clone()).await?;
@@ -425,6 +428,60 @@ impl Preparation<'_> {
             ),
         }
     }
+
+    async fn plugins(
+        &self,
+        profile: &Profile,
+        image: &str,
+        ordinal: i64,
+    ) -> Result<Option<(String, String)>> {
+        let arguments =
+            serde_json::to_string(&(&profile.executable, profile.provider, &profile.plugins))?;
+        let home = format!(
+            "profile-{}",
+            sha256(&serde_json::to_vec(&(
+                &self.attempt.profile_id,
+                image,
+                &arguments
+            ))?)
+        );
+        let source = include_str!("plugin_setup.js");
+        let bytes = format!(
+            "{source}\ninstallPlugins(...{arguments}).catch(error => {{ console.error(error.message); process.exitCode = 1; }});\n"
+        );
+        let (issue, attempt, base, key) = (
+            self.attempt.issue_id.clone(),
+            self.attempt.id.clone(),
+            image.to_owned(),
+            home.clone(),
+        );
+        let previous = self.coord.store.call(move |db| {
+            Ok(db.query_row(
+                &format!("{STEP} WHERE issue_id=?1 AND base_image=?2 AND profile_home=?3 AND (output_image IS NOT NULL OR attempt_id=?4)"),
+                params![issue, base, key, attempt], Step::read,
+            ).optional()?)
+        }).await?;
+        let mut step = match previous {
+            Some(step) => step,
+            None => {
+                let mount = self.ws.provider_home(profile.provider, &home)?;
+                self.begin(
+                    profile,
+                    (image, image),
+                    ordinal,
+                    bytes.as_bytes(),
+                    SetupUser::User,
+                    Some((&home, mount)),
+                )
+                .await?
+            }
+        };
+        let name = format!("plugins for profile {}", self.attempt.profile_id);
+        Ok(self
+            .advance(&mut step, bytes.as_bytes(), &name)
+            .await?
+            .map(|image| (image, home)))
+    }
 }
 
 pub(super) async fn prepare(
@@ -435,15 +492,21 @@ pub(super) async fn prepare(
     profile: &Profile,
     scripts: &[SetupScript],
     now: i64,
-) -> Result<Option<ProviderImage>> {
-    let prior = latest(&coord.store, attempt).await?;
+) -> Result<Option<(ProviderImage, Option<String>)>> {
+    let active = attempt.id.clone();
+    let prior = coord
+        .store
+        .call(move |db| {
+            Ok(db.query_row(
+            "SELECT base_image FROM sandbox_steps WHERE attempt_id=? ORDER BY ordinal LIMIT 1",
+            [active],
+            |row| row.get::<_, String>(0),
+        ).optional()?)
+        })
+        .await?;
     let mut image = coord
         .engine
-        .provider_image(
-            prior
-                .as_ref()
-                .map_or(profile.image.as_str(), |step| &step.base_image),
-        )
+        .provider_image(prior.as_deref().unwrap_or(&profile.image))
         .await?;
     if image.provider != profile.provider.name() {
         let message = "sandbox base image provider differs from the profile";
@@ -456,7 +519,7 @@ pub(super) async fn prepare(
     let (issue, active, selected) = (attempt.issue_id.clone(), attempt.id.clone(), base.clone());
     let mut steps = coord.store.call(move |db| {
         let mut statement = db.prepare(&format!(
-            "{STEP} WHERE issue_id=?1 AND base_image=?2 AND (output_image IS NOT NULL OR attempt_id=?3)"
+            "{STEP} WHERE issue_id=?1 AND base_image=?2 AND profile_home='' AND (output_image IS NOT NULL OR attempt_id=?3)"
         ))?;
         Ok(statement.query_map(params![issue,selected,active], Step::read)?
             .map(|result| result.map(|step| (step.ordinal, step)))
@@ -484,15 +547,36 @@ pub(super) async fn prepare(
             step
         } else {
             preparation
-                .begin(profile, (&base, &image.id), ordinal, script, bytes)
+                .begin(
+                    profile,
+                    (&base, &image.id),
+                    ordinal,
+                    bytes,
+                    script.run_as,
+                    None,
+                )
                 .await?
         };
-        let Some(digest) = preparation.advance(&mut step, bytes, script).await? else {
+        let Some(digest) = preparation
+            .advance(&mut step, bytes, &script.file.to_string_lossy())
+            .await?
+        else {
             return Ok(None);
         };
         image.id = digest;
     }
-    Ok(Some(image))
+    if profile.plugins.is_empty() {
+        return Ok(Some((image, None)));
+    }
+    let Some((digest, home)) = preparation
+        .plugins(profile, &image.id, i64::try_from(scripts.len())?)
+        .await
+        .context(PluginSetupFailure)?
+    else {
+        return Ok(None);
+    };
+    image.id = digest;
+    Ok(Some((image, Some(home))))
 }
 
 pub(crate) async fn cleanup_issue(coord: &Coordinator, issue: Uuid) -> Result<()> {

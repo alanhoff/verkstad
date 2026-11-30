@@ -1,0 +1,223 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProfileFile",
+  "type": "object",
+  "properties": {
+    "agents_md": {
+      "description": "Global instructions for this profile, relative to the profile file.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "auth": {
+      "$ref": "#/$defs/ProfileAuth"
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/EnvRef"
+      }
+    },
+    "executable": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "image": {
+      "type": "string"
+    },
+    "job_timeout_seconds": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "model": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pin_subagent_settings": {
+      "description": "Restrict provider-native delegation to the selected model and reasoning effort.",
+      "type": "boolean"
+    },
+    "plugins": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Plugin"
+      }
+    },
+    "provider": {
+      "$ref": "#/$defs/Provider"
+    },
+    "reasoning": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "resources": {
+      "$ref": "#/$defs/Resources"
+    },
+    "unattended_mode": {
+      "$ref": "#/$defs/UnattendedMode"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "provider",
+    "image",
+    "executable",
+    "auth",
+    "unattended_mode",
+    "environment",
+    "resources"
+  ],
+  "$defs": {
+    "CredentialStrategy": {
+      "type": "string",
+      "enum": [
+        "copy_credential_file"
+      ]
+    },
+    "EnvRef": {
+      "type": "object",
+      "properties": {
+        "from_env": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from_env"
+      ]
+    },
+    "Plugin": {
+      "type": "object",
+      "properties": {
+        "approve_hooks": {
+          "type": "boolean"
+        },
+        "id": {
+          "description": "Provider plugin identifier in `name@marketplace` form.",
+          "type": "string"
+        },
+        "marketplace": {
+          "description": "Git marketplace source to register before installing the plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ]
+    },
+    "ProfileAuth": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/EnvRef"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "env"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "env"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "state_directory"
+            },
+            "path": {
+              "type": "string"
+            },
+            "provider": {
+              "$ref": "#/$defs/Provider"
+            },
+            "refresh_writes": {
+              "type": "boolean"
+            },
+            "strategy": {
+              "$ref": "#/$defs/CredentialStrategy"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "path",
+            "provider",
+            "strategy",
+            "refresh_writes"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "chatgpt"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "Provider": {
+      "type": "string",
+      "enum": [
+        "codex",
+        "claude"
+      ]
+    },
+    "Resources": {
+      "type": "object",
+      "properties": {
+        "cpus": {
+          "type": "number",
+          "format": "double"
+        },
+        "memory_mb": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "memory_mb",
+        "cpus"
+      ]
+    },
+    "UnattendedMode": {
+      "type": "string",
+      "enum": [
+        "container_full_access"
+      ]
+    }
+  }
+}

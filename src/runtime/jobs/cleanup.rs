@@ -20,8 +20,9 @@ pub(super) async fn track(store: &Store, a: &Attempt, provider: Provider) -> Res
 pub async fn recover_cleanup(coord: &Coordinator, cfg: &LoadedConfig) -> Result<()> {
     let rows=coord.store.call(|conn|{
         let mut stm=conn.prepare("SELECT a.id,a.issue_id,p.provider,a.docker_id,a.image_digest,a.labels_json,
-            CASE WHEN a.codex_auth_directory IS NOT NULL THEN a.session_id END
+            CASE WHEN a.codex_auth_directory IS NOT NULL THEN COALESCE(j.launch_json->>'profile_home',a.session_id) END
             FROM job_cleanup p JOIN attempts a ON a.id=p.attempt_id
+            LEFT JOIN job_runs j ON j.attempt_id=a.id
             WHERE p.cleaned_at_ms IS NULL AND a.state IN ('failed','succeeded','cancelled') ORDER BY a.ended_at_ms,a.id")?;
         Ok(stm.query_map([],|r|Ok((
             r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,

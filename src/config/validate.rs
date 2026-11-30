@@ -5,6 +5,7 @@ use url::Url;
 
 pub(super) fn config(
     main: &Config,
+    profiles: &BTreeMap<String, Profile>,
     roles: &BTreeMap<String, Role>,
     mcp_servers: &BTreeMap<String, McpServer>,
     workflows: &BTreeMap<String, Workflow>,
@@ -55,14 +56,14 @@ pub(super) fn config(
         if let Some(sandbox) = &workflow.sandbox {
             sandbox
                 .config
-                .validate_volumes(main, None)
+                .validate_volumes(main, profiles.values(), None)
                 .with_context(|| format!("workflow {id} sandbox volumes"))?;
         }
     }
     for (id, role) in roles {
         identifier(id).context("role ID")?;
         ensure!(
-            main.profiles.contains_key(&role.profile),
+            profiles.contains_key(&role.profile),
             "role {id} references unknown profile"
         );
         ensure!(
@@ -125,7 +126,7 @@ pub(super) fn config(
         )
         .chain(gateway.operator_token_env.as_deref())
         .collect();
-    for (id, profile) in &main.profiles {
+    for (id, profile) in profiles {
         validate_profile(profile, &reserved).with_context(|| format!("profiles.{id}"))?;
         identifier(id).context("profile ID")?;
     }
@@ -150,6 +151,38 @@ pub(super) fn config(
 }
 
 fn validate_profile(profile: &Profile, reserved: &BTreeSet<&str>) -> Result<()> {
+    let mut plugins = BTreeSet::new();
+    for plugin in &profile.plugins {
+        let (name, marketplace) = plugin
+            .id
+            .split_once('@')
+            .context("plugin ID must be name@marketplace")?;
+        identifier(name).with_context(|| format!("plugin ID {}", plugin.id))?;
+        identifier(marketplace).with_context(|| format!("plugin ID {}", plugin.id))?;
+        ensure!(
+            plugins.insert(&plugin.id),
+            "duplicate plugin ID {}",
+            plugin.id
+        );
+        ensure!(
+            plugin
+                .marketplace
+                .as_ref()
+                .is_none_or(|source| !source.trim().is_empty() && !source.contains('\0')),
+            "plugin {} has an invalid marketplace source",
+            plugin.id
+        );
+        ensure!(
+            profile.provider != Provider::Claude || plugin.approve_hooks,
+            "Claude plugin {} requires approve_hooks: true because enabling it enables its hooks",
+            plugin.id
+        );
+        ensure!(
+            profile.provider != Provider::Codex || marketplace != "openai-curated-remote",
+            "plugin {} requires an account-wide install; use a Git marketplace instead",
+            plugin.id
+        );
+    }
     ensure!(
         !profile.pin_subagent_settings || (profile.model.is_some() && profile.reasoning.is_some()),
         "pin_subagent_settings requires both model and reasoning"

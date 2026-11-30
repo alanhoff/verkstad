@@ -229,12 +229,19 @@ sandbox:
         read_only: false
 "#,
     )?;
-    let yaml = fs::read_to_string(&path)?
-        .replace("local/verkstad-codex:tested", &format!("{tag}:codex"))
-        .replace("local/verkstad-claude:tested", &format!("{tag}:claude"))
-        .replace("executable: codex", "executable: /usr/local/bin/probe-job")
-        .replace("executable: claude", "executable: /usr/local/bin/probe-job");
-    fs::write(&path, yaml)?;
+    for provider in ["codex", "claude"] {
+        let profile = temp.path().join(format!("profiles/{provider}.yaml"));
+        let yaml = fs::read_to_string(&profile)?
+            .replace(
+                &format!("local/verkstad-{provider}:tested"),
+                &format!("{tag}:{provider}"),
+            )
+            .replace(
+                &format!("executable: {provider}"),
+                "executable: /usr/local/bin/probe-job",
+            );
+        fs::write(profile, yaml)?;
+    }
     let env_file = temp.path().join(".env");
     fs::write(
         &env_file,

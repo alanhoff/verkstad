@@ -38,10 +38,11 @@ fn host_service_credentials<'a>(
 
 fn credential_variables<'a>(
     main: &'a Config,
+    profiles: &'a BTreeMap<String, Profile>,
     workflows: &'a BTreeMap<String, Workflow>,
 ) -> Vec<&'a str> {
     let mut names: Vec<_> = host_service_credentials(main, workflows).collect();
-    for profile in main.profiles.values() {
+    for profile in profiles.values() {
         if let ProfileAuth::Env { env } = &profile.auth {
             names.extend(env.values().map(|binding| binding.from_env.as_str()));
         }
@@ -52,10 +53,11 @@ fn credential_variables<'a>(
 #[derive(Clone, Debug)]
 pub struct LoadedConfig {
     pub main: Config,
+    pub profiles: BTreeMap<String, Profile>,
     pub roles: BTreeMap<String, Role>,
     pub workflows: BTreeMap<String, Workflow>,
     pub mcp_servers: BTreeMap<String, McpServer>,
-    /// Immutable input bytes for roles, workspace templates, and sandbox setup.
+    /// Immutable input bytes for profiles, agents, and sandbox setup.
     pub assets: BTreeMap<PathBuf, Vec<u8>>,
     pub snapshot: Value,
     pub hash: String,
@@ -75,18 +77,26 @@ impl LoadedConfig {
         let mut main: Config = read_yaml(&path)?;
         main.storage.database = resolve(base, &main.storage.database)?;
         main.storage.workspace_root = resolve(base, &main.storage.workspace_root)?;
-        for profile in main.profiles.values_mut() {
-            if let ProfileAuth::StateDirectory { path, .. } = &mut profile.auth {
-                *path = resolve(base, path)?;
-            }
-        }
-        let templates = &mut main.workspace_templates;
-        templates.agents_md = resolve(base, &templates.agents_md)?;
-        templates.skills_directory = resolve(base, &templates.skills_directory)?;
         let mut assets = BTreeMap::new();
-        load_text(&templates.agents_md, &mut assets).context("workspace_templates.agents_md")?;
-        load_directory(&templates.skills_directory, &mut assets)
-            .context("workspace_templates.skills_directory")?;
+        let mut profiles = BTreeMap::new();
+        for path in &mut main.profiles {
+            *path = resolve(base, path)?;
+            let ProfileFile { id, mut profile } = read_yaml(path)?;
+            let profile_dir = path.parent().context("profile file has no directory")?;
+            if let ProfileAuth::StateDirectory { path, .. } = &mut profile.auth {
+                *path = resolve(profile_dir, path)?;
+            }
+            if let Some(instructions) = &mut profile.agents_md {
+                *instructions = resolve(profile_dir, instructions)?;
+                load_text(instructions, &mut assets)
+                    .with_context(|| format!("profile {id} agents_md"))?;
+            }
+            ensure!(
+                profiles.insert(id.clone(), profile).is_none(),
+                "duplicate profile ID {id} in {}",
+                path.display()
+            );
+        }
         let mut roles = BTreeMap::new();
         let mut mcp_servers = main.mcp_servers.clone();
         for path in &mut main.agents {
@@ -127,13 +137,14 @@ impl LoadedConfig {
                 "duplicate workflow ID {id}"
             );
         }
-        validate::config(&main, &roles, &mcp_servers, &workflows)?;
+        validate::config(&main, &profiles, &roles, &mcp_servers, &workflows)?;
         let digests: BTreeMap<_, _> = assets.iter().map(|(p, bytes)| (p, sha256(bytes))).collect();
-        let snapshot = json!({"config":main, "roles":roles, "workflows":workflows,
+        let snapshot = json!({"config":main, "profiles":profiles, "roles":roles, "workflows":workflows,
             "mcp_servers":mcp_servers, "asset_sha256":digests});
         let hash = sha256(&serde_json::to_vec(&snapshot)?);
         Ok(Self {
             main,
+            profiles,
             roles,
             workflows,
             mcp_servers,
@@ -145,10 +156,11 @@ impl LoadedConfig {
 
     pub fn validate_environment(&self, env: &Environment) -> Result<()> {
         let config = &self.main;
-        let mut required: BTreeSet<_> = credential_variables(config, &self.workflows)
-            .into_iter()
-            .collect();
-        for profile in config.profiles.values() {
+        let mut required: BTreeSet<_> =
+            credential_variables(config, &self.profiles, &self.workflows)
+                .into_iter()
+                .collect();
+        for profile in self.profiles.values() {
             required.extend(profile.environment.values().map(|r| r.from_env.as_str()));
         }
         // A defined server that no role lists needs no token.
@@ -170,7 +182,7 @@ impl LoadedConfig {
                 if let Some(sandbox) = &workflow.sandbox {
                     sandbox
                         .config
-                        .validate_volumes(config, Some(file))
+                        .validate_volumes(config, self.profiles.values(), Some(file))
                         .with_context(|| format!("workflow {id} sandbox volumes"))?;
                 }
             }

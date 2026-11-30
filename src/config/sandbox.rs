@@ -1,4 +1,4 @@
-use super::{Config, ProfileAuth, chatgpt::profiles_root, resolve};
+use super::{Config, Profile, ProfileAuth, chatgpt::profiles_root, resolve};
 use anyhow::{Context, Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -116,7 +116,12 @@ impl SandboxConfig {
         Ok(())
     }
 
-    pub(crate) fn validate_volumes(&self, cfg: &Config, env_file: Option<&Path>) -> Result<()> {
+    pub(crate) fn validate_volumes<'a>(
+        &self,
+        cfg: &Config,
+        profiles: impl IntoIterator<Item = &'a Profile>,
+        env_file: Option<&Path>,
+    ) -> Result<()> {
         if self.volumes.is_empty() {
             return Ok(());
         }
@@ -134,8 +139,8 @@ impl SandboxConfig {
         ];
         protected.extend(env_file.map(Path::to_owned));
         protected.extend(
-            cfg.profiles
-                .values()
+            profiles
+                .into_iter()
                 .filter_map(|profile| match &profile.auth {
                     ProfileAuth::StateDirectory { path, .. } => Some(path.clone()),
                     ProfileAuth::Env { .. } | ProfileAuth::Chatgpt {} => None,

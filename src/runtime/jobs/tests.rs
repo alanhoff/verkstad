@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{Config, SourceType, snapshots, write_defaults};
+use crate::config::{Config, ProfileFile, SourceType, snapshots, write_defaults};
 use std::fs;
 
 #[tokio::test]
@@ -63,7 +63,11 @@ async fn launches_use_pinned_agent_overrides_and_active_profile_defaults() -> Re
 
     let mut config: Config = serde_saphyr::from_str(&current)?;
     config.runtime.max_active_issues = u32::try_from(cases.len())?;
-    for profile in config.profiles.values_mut() {
+    for profile_path in &config.profiles {
+        let profile_path = dir.path().join(profile_path);
+        let mut settings: ProfileFile =
+            serde_saphyr::from_str(&fs::read_to_string(&profile_path)?)?;
+        let profile = &mut settings.profile;
         profile.model = Some("profile-model".into());
         profile.reasoning = Some("low".into());
         if let ProfileAuth::Env { env } = &mut profile.auth {
@@ -71,9 +75,11 @@ async fn launches_use_pinned_agent_overrides_and_active_profile_defaults() -> Re
                 binding.from_env = "VERKSTAD_TEST_PROVIDER_KEY".into();
             }
         }
+        fs::write(&profile_path, serde_saphyr::to_string(&settings)?)?;
     }
     fs::write(&path, serde_saphyr::to_string(&config)?)?;
     let active = LoadedConfig::load(&path)?;
+    snapshots::save(&store, &active).await?;
     let env_file = dir.path().join(".env");
     fs::write(&env_file, "VERKSTAD_TEST_PROVIDER_KEY=test\n")?;
     let env = Environment::load(&env_file)?;
@@ -109,7 +115,7 @@ async fn launches_use_pinned_agent_overrides_and_active_profile_defaults() -> Re
         let attempt = admission::admit_next(&store, &active, 0)
             .await?
             .context("test turn was not admitted")?;
-        let profile = active.main.profiles[&attempt.profile_id].clone();
+        let profile = active.profiles[&attempt.profile_id].clone();
         let image = ProviderImage {
             id: "test-image".into(),
             provider: provider.into(),
@@ -118,12 +124,12 @@ async fn launches_use_pinned_agent_overrides_and_active_profile_defaults() -> Re
         let workspace = Workspace::seed(&active, issue)?;
         let (run, _, _) = create_launch(
             &store,
-            (&active, &pinned, profile),
+            (&active, &pinned, profile, None),
             &env,
             &attempt,
             &workspace,
             0,
-            image,
+            (image, None),
         )
         .await?;
         assert!(

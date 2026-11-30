@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    config::{Config, ProfileAuth, chatgpt::test_login},
+    config::{ProfileAuth, ProfileFile, chatgpt::test_login},
     runtime::workspace::files,
 };
 use serde_json::Value;
@@ -53,12 +53,13 @@ async fn codex_chatgpt_shares_atomic_refreshes_across_supervisor_restart() -> Re
     build_images(context.path(), &tag, &["codex"], CHATGPT_JOB)?;
     let path = temp.path().join("verkstad.yaml");
     write_defaults(&path, SourceType::Csv, None, None)?;
-    let mut settings: Config = serde_saphyr::from_str(&fs::read_to_string(&path)?)?;
-    let profile = settings.profiles.get_mut("codex").unwrap();
+    let profile_path = temp.path().join("profiles/codex.yaml");
+    let mut settings: ProfileFile = serde_saphyr::from_str(&fs::read_to_string(&profile_path)?)?;
+    let profile = &mut settings.profile;
     profile.auth = ProfileAuth::Chatgpt {};
     profile.image = format!("{tag}:codex");
     profile.executable = "/usr/local/bin/probe-job".into();
-    fs::write(&path, serde_saphyr::to_string(&settings)?)?;
+    fs::write(&profile_path, serde_saphyr::to_string(&settings)?)?;
     let cfg = LoadedConfig::load(&path)?;
     let env_file = temp.path().join(".env");
     fs::write(

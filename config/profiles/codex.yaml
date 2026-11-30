@@ -1,0 +1,17 @@
+id: codex
+provider: codex
+image: local/verkstad-codex:tested
+executable: codex
+auth:
+  kind: env
+  env:
+    CODEX_API_KEY: {from_env: OPENAI_API_KEY}
+model: null
+reasoning: null
+unattended_mode: container_full_access
+job_timeout_seconds: null
+environment: {}
+resources:
+  memory_mb: 4096
+  cpus: 2
+agents_md: ./workspace.md

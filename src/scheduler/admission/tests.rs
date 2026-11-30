@@ -7,7 +7,7 @@ async fn chatgpt_reserves_the_login_until_finalization_and_skips_queued_turns() 
     let path = temp.path().join("verkstad.yaml");
     write_defaults(&path, SourceType::Csv, None, None)?;
     let mut cfg = LoadedConfig::load(&path)?;
-    cfg.main.profiles.get_mut("codex").unwrap().auth = ProfileAuth::Chatgpt {};
+    cfg.profiles.get_mut("codex").unwrap().auth = ProfileAuth::Chatgpt {};
     let storage = &cfg.main.storage;
     let login = ChatgptDirectory::for_profile(&storage.database, "codex");
     let store = Store::open(&storage.database, &storage.workspace_root).await?;
@@ -56,6 +56,7 @@ async fn chatgpt_reserves_the_login_until_finalization_and_skips_queued_turns() 
         &store,
         &first.id,
         Ended {
+            pause_issue: false,
             succeeded: false,
             summary: "test turn did not start".into(),
             backoff: (60, 60),

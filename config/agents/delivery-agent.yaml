@@ -2,5 +2,5 @@ id: delivery-agent
 description: Deliver and verify the outcome of a issue.
 profile: codex
 instructions_file: ./prompts/delivery.md
-skills: []
+skills: [./skills/github-delivery, ./skills/linear-issue, ./skills/independent-review]
 mcp_servers: [verkstad, linear, github]

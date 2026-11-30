@@ -39,14 +39,28 @@ fn read(db: &Connection, hash: &str) -> Result<LoadedConfig> {
         "stored configuration checksum differs from {hash}"
     );
     let mut config = snapshot["config"].clone();
+    let mut profiles = snapshot["profiles"].clone();
+    if profiles.is_null() {
+        // Startup and pinned issues still read revisions written before profile files.
+        let fields = config
+            .as_object_mut()
+            .context("invalid stored configuration")?;
+        fields.remove("workspace_templates");
+        profiles = fields
+            .insert("profiles".into(), json!([]))
+            .context("stored configuration lacks profiles")?;
+    }
     // The retired mode is only decoded after verifying the original revision hash.
-    if let Some(profiles) = config.get_mut("profiles").and_then(Value::as_object_mut) {
-        for profile in profiles.values_mut() {
-            if profile["auth"]["kind"] == "bridge" {
-                profile["auth"]["kind"] = json!("chatgpt");
-            }
+    for profile in profiles
+        .as_object_mut()
+        .context("invalid stored profiles")?
+        .values_mut()
+    {
+        if profile["auth"]["kind"] == "bridge" {
+            profile["auth"]["kind"] = json!("chatgpt");
         }
     }
+    let profiles = serde_json::from_value(profiles)?;
     let main = serde_json::from_value(config)?;
     let roles = serde_json::from_value(snapshot["roles"].clone())?;
     let workflows = serde_json::from_value(snapshot["workflows"].clone())?;
@@ -73,6 +87,7 @@ fn read(db: &Connection, hash: &str) -> Result<LoadedConfig> {
     }
     Ok(LoadedConfig {
         main,
+        profiles,
         roles,
         workflows,
         mcp_servers,

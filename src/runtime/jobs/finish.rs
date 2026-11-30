@@ -18,16 +18,16 @@ pub async fn recover_local_failures(
             .store
             .call(move |c| {
                 Ok(c.query_row(
-                    "SELECT json_extract(exit_metadata_json,'$.error') FROM attempts
+                    "SELECT json_extract(exit_metadata_json,'$.error'),COALESCE(json_extract(exit_metadata_json,'$.pause_issue'),0) FROM attempts
             WHERE id=? AND json_extract(exit_metadata_json,'$.never_started')=1",
                     [id],
-                    |r| r.get::<_, String>(0),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
                 )
                 .optional()?)
             })
             .await?;
-        if let Some(message) = failure {
-            failed_launch(&coord.store, cfg, &a, &message, now).await?;
+        if let Some((message, pause_issue)) = failure {
+            failed_launch(&coord.store, cfg, &a, &message, pause_issue, now).await?;
         }
     }
     Ok(())
@@ -149,10 +149,12 @@ pub(super) async fn failed_launch(
     cfg: &LoadedConfig,
     a: &Attempt,
     message: &str,
+    pause_issue: bool,
     now: i64,
 ) -> Result<()> {
     let ended = admission::Ended {
         succeeded: false,
+        pause_issue,
         summary: format!(
             "the {} turn {} could not start: {message}",
             a.agent_id, a.id
@@ -313,6 +315,7 @@ pub async fn finish(
         .await?;
     let ended = admission::Ended {
         succeeded,
+        pause_issue: false,
         summary,
         backoff: (
             cfg.main.transport.backoff_initial_seconds,

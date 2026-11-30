@@ -33,6 +33,13 @@ pub(super) fn credential_file(provider: Provider) -> &'static str {
     }
 }
 
+pub(super) fn transcript_directory(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Codex => "sessions",
+        Provider::Claude => "projects",
+    }
+}
+
 pub(super) fn import_credential(path: &Path, provider: Provider) -> Result<Vec<u8>> {
     let bytes = files::read(path, Path::new(credential_file(provider)))
         .context("read provider credential file")?;
@@ -100,10 +107,7 @@ impl Workspace {
         files::name(ctx)?;
         Uuid::parse_str(id).context("invalid native session UUID")?;
         let state = PathBuf::from("state").join(provider.name()).join(ctx);
-        let parent = state.join(match provider {
-            Provider::Codex => "sessions",
-            Provider::Claude => "projects",
-        });
+        let parent = state.join(transcript_directory(provider));
         match fs::symlink_metadata(self.private.join(&parent)) {
             Ok(m) => ensure!(
                 m.is_dir(),

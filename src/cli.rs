@@ -198,7 +198,7 @@ impl Cli {
             Command::Profile {
                 command: ProfileCommand::Login { ref profile },
             } => {
-                crate::runtime::engine::profile_login(&loaded.main, profile).await?;
+                crate::runtime::engine::profile_login(&loaded, profile).await?;
                 self.output(
                     &format!("Saved ChatGPT login for profile {profile}"),
                     json!({"profile":profile,"auth":"chatgpt"}),
@@ -294,7 +294,7 @@ impl Cli {
                 crate::runtime::engine::Engine::connect(&loaded.main.runtime.docker_host)
                     .await?;
             let mut images = std::collections::BTreeMap::new();
-            for (name, settings) in &loaded.main.profiles {
+            for (name, settings) in &loaded.profiles {
                 if profile.is_none_or(|p| p == name) {
                     images.insert(
                         name,

@@ -23,9 +23,9 @@
       }
     },
     "profiles": {
-      "type": "object",
-      "additionalProperties": {
-        "$ref": "#/$defs/Profile"
+      "type": "array",
+      "items": {
+        "type": "string"
       }
     },
     "repository_hints": {
@@ -57,9 +57,6 @@
       "items": {
         "type": "string"
       }
-    },
-    "workspace_templates": {
-      "$ref": "#/$defs/WorkspaceTemplates"
     }
   },
   "additionalProperties": false,
@@ -68,30 +65,11 @@
     "runtime",
     "github",
     "profiles",
-    "workspace_templates",
     "repository_hints",
     "transport",
     "gateway"
   ],
   "$defs": {
-    "CredentialStrategy": {
-      "type": "string",
-      "enum": [
-        "copy_credential_file"
-      ]
-    },
-    "EnvRef": {
-      "type": "object",
-      "properties": {
-        "from_env": {
-          "type": "string"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "from_env"
-      ]
-    },
     "Gateway": {
       "type": "object",
       "properties": {
@@ -148,142 +126,6 @@
         "url"
       ]
     },
-    "Profile": {
-      "type": "object",
-      "properties": {
-        "auth": {
-          "$ref": "#/$defs/ProfileAuth"
-        },
-        "environment": {
-          "type": "object",
-          "additionalProperties": {
-            "$ref": "#/$defs/EnvRef"
-          }
-        },
-        "executable": {
-          "type": "string"
-        },
-        "image": {
-          "type": "string"
-        },
-        "job_timeout_seconds": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "model": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "pin_subagent_settings": {
-          "description": "Restrict provider-native delegation to the selected model and reasoning effort.",
-          "type": "boolean"
-        },
-        "provider": {
-          "$ref": "#/$defs/Provider"
-        },
-        "reasoning": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "resources": {
-          "$ref": "#/$defs/Resources"
-        },
-        "unattended_mode": {
-          "$ref": "#/$defs/UnattendedMode"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "provider",
-        "image",
-        "executable",
-        "auth",
-        "unattended_mode",
-        "environment",
-        "resources"
-      ]
-    },
-    "ProfileAuth": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "env": {
-              "type": "object",
-              "additionalProperties": {
-                "$ref": "#/$defs/EnvRef"
-              }
-            },
-            "kind": {
-              "type": "string",
-              "const": "env"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "env"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "state_directory"
-            },
-            "path": {
-              "type": "string"
-            },
-            "provider": {
-              "$ref": "#/$defs/Provider"
-            },
-            "refresh_writes": {
-              "type": "boolean"
-            },
-            "strategy": {
-              "$ref": "#/$defs/CredentialStrategy"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "path",
-            "provider",
-            "strategy",
-            "refresh_writes"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "chatgpt"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "kind"
-          ]
-        }
-      ]
-    },
-    "Provider": {
-      "type": "string",
-      "enum": [
-        "codex",
-        "claude"
-      ]
-    },
     "RepositoryHint": {
       "type": "object",
       "properties": {
@@ -300,25 +142,6 @@
       "additionalProperties": false,
       "required": [
         "repository"
-      ]
-    },
-    "Resources": {
-      "type": "object",
-      "properties": {
-        "cpus": {
-          "type": "number",
-          "format": "double"
-        },
-        "memory_mb": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "memory_mb",
-        "cpus"
       ]
     },
     "Runtime": {
@@ -419,28 +242,6 @@
         "request_timeout_seconds",
         "backoff_initial_seconds",
         "backoff_max_seconds"
-      ]
-    },
-    "UnattendedMode": {
-      "type": "string",
-      "enum": [
-        "container_full_access"
-      ]
-    },
-    "WorkspaceTemplates": {
-      "type": "object",
-      "properties": {
-        "agents_md": {
-          "type": "string"
-        },
-        "skills_directory": {
-          "type": "string"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "agents_md",
-        "skills_directory"
       ]
     }
   }

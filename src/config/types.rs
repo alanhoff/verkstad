@@ -13,7 +13,7 @@ pub struct Config {
     pub storage: Storage,
     pub runtime: Runtime,
     pub github: Github,
-    pub profiles: BTreeMap<String, Profile>,
+    pub profiles: Vec<PathBuf>,
     /// Paths to individual agent definitions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<PathBuf>,
@@ -24,7 +24,6 @@ pub struct Config {
     pub mcp_servers: BTreeMap<String, McpServer>,
     #[serde(default)]
     pub workflows: Vec<PathBuf>,
-    pub workspace_templates: WorkspaceTemplates,
     /// Printed in each turn's brief.
     pub repository_hints: Vec<RepositoryHint>,
     pub transport: Transport,
@@ -183,6 +182,14 @@ pub struct Github {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ProfileFile {
+    pub id: String,
+    #[serde(flatten)]
+    pub profile: Profile,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Profile {
     pub provider: Provider,
     pub image: String,
@@ -197,6 +204,23 @@ pub struct Profile {
     pub job_timeout_seconds: Option<u64>,
     pub environment: BTreeMap<String, EnvRef>,
     pub resources: Resources,
+    /// Global instructions for this profile, relative to the profile file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents_md: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<Plugin>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Plugin {
+    /// Provider plugin identifier in `name@marketplace` form.
+    pub id: String,
+    /// Git marketplace source to register before installing the plugin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marketplace: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approve_hooks: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -207,6 +231,13 @@ pub enum Provider {
 }
 
 impl Provider {
+    pub(crate) fn home_variable(self) -> &'static str {
+        match self {
+            Self::Codex => "CODEX_HOME",
+            Self::Claude => "CLAUDE_CONFIG_DIR",
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -258,13 +289,6 @@ pub struct EnvRef {
 pub struct Resources {
     pub memory_mb: u64,
     pub cpus: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceTemplates {
-    pub agents_md: PathBuf,
-    pub skills_directory: PathBuf,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

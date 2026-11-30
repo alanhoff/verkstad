@@ -42,7 +42,11 @@ pub fn prepare(
                     "-c",
                     "approval_policy=\"never\"",
                     "-c",
-                    "features.plugins=false",
+                    if profile.plugins.is_empty() {
+                        "features.plugins=false"
+                    } else {
+                        "features.plugins=true"
+                    },
                     "-c",
                     "features.remote_plugin=false",
                     "--sandbox",
@@ -50,6 +54,9 @@ pub fn prepare(
                 ]
                 .map(str::to_owned),
             );
+            if !profile.plugins.is_empty() {
+                argv.extend(["-c".into(), "features.hooks=true".into()]);
+            }
             if matches!(profile.auth, ProfileAuth::Chatgpt {}) {
                 argv.extend(["-c".into(), FILE_STORAGE.into()]);
             }

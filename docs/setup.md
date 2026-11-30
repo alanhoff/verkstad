@@ -14,7 +14,7 @@ cargo install --path . --locked
 
 Verkstad uses `$XDG_CONFIG_HOME/verkstad/verkstad.local.yaml` when `XDG_CONFIG_HOME` is an absolute path, and `~/.config/verkstad/verkstad.local.yaml` otherwise. Use `--config PATH` to select another installation. Run `init`, `run`, and operator commands from any working directory.
 
-Place a private `.env` next to the selected YAML and set its file mode to `0600`, or supply variables through the supervisor's process environment. Use `--env-file PATH` to select a file elsewhere. Process variables take precedence over file values. Relative workflow, agent file, storage and template paths resolve from the main YAML. Agent instruction and skill paths are relative to the agent file. CSV paths are relative to the workflow file. [Example environment file](../.env.example)
+Place a private `.env` next to the selected YAML and set its file mode to `0600`, or supply variables through the supervisor's process environment. Use `--env-file PATH` to select a file elsewhere. Process variables take precedence over file values. Relative profile, workflow, agent and storage paths resolve from the main YAML. Agent instruction and skill paths resolve from the agent file. Profile instruction and credential-state paths resolve from the profile file. CSV paths resolve from the workflow file. [Example environment file](../.env.example)
 
 | Variable in the shipped configuration | Purpose |
 | --- | --- |
@@ -26,7 +26,7 @@ Place a private `.env` next to the selected YAML and set its file mode to `0600`
 | `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL` | Optional commit identity written into each job's git configuration. |
 | `VERKSTAD_MCP_TOKEN` | Optional operator token for the Verkstad MCP server. [Give agents MCP servers](#give-agents-mcp-servers) |
 
-Choose a source when initializing. Init writes configuration and templates, not source data.
+Choose a source when initializing. Init writes configuration, instructions and skills, not source data.
 
 ```sh
 verkstad init --source linear  # or github_issues, github_prs, csv
@@ -35,7 +35,7 @@ verkstad doctor --fix
 verkstad doctor
 ```
 
-To keep an installation in the previous setup directory, use `--config ~/.local/share/verkstad/verkstad.local.yaml` on supervisor and operator commands. To adopt the new default, stop the supervisor and copy the YAML, `.env` if present, and its workflow, agent and template files into the default configuration directory. In the copied YAML, point `storage.database` and `storage.workspace_root` at their original absolute paths. Update any relative CSV or provider state paths that refer to data left in the previous directory. Restart with `verkstad run`.
+To keep an installation in the previous setup directory, use `--config ~/.local/share/verkstad/verkstad.local.yaml` on supervisor and operator commands. To adopt the new default, stop the supervisor and copy the YAML, `.env` if present, and the referenced config, instruction and skill files into the default configuration directory. In the copied YAML, point `storage.database` and `storage.workspace_root` at their original absolute paths. Update any relative CSV or provider state paths that refer to data left in the previous directory. Restart with `verkstad run`.
 
 Review the generated workflow, repository hints and `runtime.max_active_issues`. List the workflow files to enable in the main YAML:
 
@@ -125,6 +125,35 @@ An omitted or empty `workflows` list pauses intake and prevents new turns. A wor
 
 Run `verkstad run` in the foreground. Use `verkstad status` to see issues and their running turns. Press Ctrl-C or send SIGTERM for a supervised shutdown, which interrupts the running turns.
 
+## Configure execution profiles
+
+List the [profile files](../config/profiles) in `verkstad.yaml`:
+
+```yaml
+profiles:
+  - ./profiles/codex.yaml
+  - ./profiles/claude.yaml
+```
+
+Each file declares its own unique `id`. Agents select that ID with `profile`. Set `agents_md` in either provider's profile to a Markdown path. Verkstad mounts the contents as the provider's user-level `AGENTS.md` or `CLAUDE.md`, separate from the agent's system instructions. Omit it to supply no profile instructions.
+
+To upgrade an inline `profiles` map, move each entry's settings to a file, add its old map key as `id`, and list the paths as above. Remove `workspace_templates`. Put its instruction file under each profile that should use it, and list needed skill directories under each agent's `skills`. Existing workspaces are not edited; any old `/workspace/AGENTS.md` remains a workspace file.
+
+Set `plugins` in a profile to install native plugins. For example, add this to a Claude profile:
+
+```yaml
+plugins:
+  - id: commit-commands@claude-plugins-official
+    marketplace: anthropics/claude-plugins-official
+    approve_hooks: true
+```
+
+Use `name@marketplace` IDs. `marketplace` is the Git source to register, such as `owner/repository` or a Git URL. Omit it if the marketplace is already available to the provider. Fresh Claude homes need a source even for the official marketplace. Verkstad does not install account-wide Codex catalog plugins or approve marketplace installer commands. Custom provider images need Node.js for plugin setup.
+
+Verkstad installs plugins at user scope in the provider container, after any workflow setup scripts and before the first turn using the profile. It reuses that installation in the issue workspace as long as the provider image and plugin configuration are unchanged. Codex trusts only the configured plugins whose `approve_hooks` is `true`. Claude enables hooks when it enables a plugin, so each Claude plugin requires `approve_hooks: true`. Claude turns with configured MCP servers still use only those MCP servers.
+
+If plugin setup fails, the turn fails without starting the agent and the issue pauses. Inspect `verkstad logs TURN_UUID`, fix the profile, run `verkstad config reload`, then `verkstad resume ISSUE_UUID` to retry the same agent.
+
 ## Configure the workflow sandbox
 
 Add `sandbox.config` to a workflow to prepare its provider images or share host directories with its agent turns.
@@ -176,12 +205,10 @@ Use `auth: {kind: chatgpt}` under a Codex profile to sign in with a ChatGPT acco
 **Upgrading from `bridge`:** Use the previous Verkstad release with the old auth configuration and set `workflows: []` to stop new work. Run it to reconcile any unfinished bridge turns and their cleanup, then stop it before opening the installation with the new binary. If migration reports blocking turn IDs, it has not changed the database; use the previous release to finish reconciliation and cleanup, then retry. Replace `bridge` with `chatgpt` in the YAML, and restore your workflow list before restarting. The upgrade does not import the old login or change any host Codex files.
 
 1. Enable [device code login](https://learn.chatgpt.com/docs/auth#preferred-device-code-authentication-beta) in ChatGPT security settings, or have your workspace admin enable it.
-2. Stop the supervisor. Set the profile's auth in the selected configuration:
+2. Stop the supervisor. Set auth in the selected Codex profile file:
 
    ```yaml
-   profiles:
-     codex:
-       auth: {kind: chatgpt}
+   auth: {kind: chatgpt}
    ```
 
 3. As the supervisor user, run `verkstad profile login codex`. Use `--config PATH` if needed, and replace `codex` with the profile ID if it differs. The configured Codex image prints a URL and one-time code. Open the URL in a browser and approve the login for the intended account and workspace.
