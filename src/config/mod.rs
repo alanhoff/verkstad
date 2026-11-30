@@ -43,8 +43,12 @@ fn credential_variables<'a>(
 ) -> Vec<&'a str> {
     let mut names: Vec<_> = host_service_credentials(main, workflows).collect();
     for profile in profiles.values() {
-        if let ProfileAuth::Env { env } = &profile.auth {
-            names.extend(env.values().map(|binding| binding.from_env.as_str()));
+        match &profile.auth {
+            ProfileAuth::Env { env } => {
+                names.extend(env.values().map(|binding| binding.from_env.as_str()))
+            }
+            ProfileAuth::Claude {} => names.push("CLAUDE_CODE_OAUTH_TOKEN"),
+            _ => {}
         }
     }
     names

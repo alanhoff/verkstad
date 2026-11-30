@@ -161,7 +161,9 @@ fn configured_environment(
     for (name, binding) in profile.environment.iter().chain(
         match &profile.auth {
             ProfileAuth::Env { env } => Some(env),
-            ProfileAuth::StateDirectory { .. } | ProfileAuth::Chatgpt {} => None,
+            ProfileAuth::StateDirectory { .. }
+            | ProfileAuth::Chatgpt {}
+            | ProfileAuth::Claude {} => None,
         }
         .into_iter()
         .flatten(),
@@ -174,6 +176,14 @@ fn configured_environment(
             "profile attempts to overwrite workspace environment {name}"
         );
         vars.insert(name.clone(), resolved.into());
+    }
+    if matches!(profile.auth, ProfileAuth::Claude {}) {
+        let token = env
+            .get("CLAUDE_CODE_OAUTH_TOKEN")
+            .context("unresolved profile variable CLAUDE_CODE_OAUTH_TOKEN")?;
+        vars.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), token.into());
+        vars.insert("ANTHROPIC_API_KEY".into(), String::new());
+        vars.insert("ANTHROPIC_AUTH_TOKEN".into(), String::new());
     }
     if matches!(profile.auth, ProfileAuth::Chatgpt {}) {
         for name in AUTH_ENV {

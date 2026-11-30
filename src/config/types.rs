@@ -270,6 +270,7 @@ pub enum ProfileAuth {
         refresh_writes: bool,
     },
     Chatgpt {},
+    Claude {},
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
