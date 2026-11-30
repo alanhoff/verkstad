@@ -17,7 +17,7 @@ async fn chatgpt_reserves_the_login_until_finalization_and_skips_queued_turns() 
     let revision = cfg.hash.clone();
     let issues = store
         .transaction(move |tx| {
-            ["delivery-agent", "review-agent", "code-agent"]
+            ["orchestrator", "reviewer", "worker"]
                 .into_iter()
                 .enumerate()
                 .map(|(i, agent)| {

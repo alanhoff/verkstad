@@ -1,5 +1,5 @@
-id: delivery-agent
-description: Deliver and verify the outcome of a issue.
+id: orchestrator
+description: Coordinate specialists, manage source status, and deliver the issue outcome.
 profile: codex
 instructions_file: ./prompts/delivery.md
 skills: [./skills/github-delivery, ./skills/linear-issue, ./skills/independent-review]

@@ -23,16 +23,20 @@ const LINEAR_SKILL: &str = "agents/skills/linear-issue/SKILL.md";
 
 const AGENT_FILES: &[(&str, &str)] = &[
     (
-        "agents/delivery-agent.yaml",
-        include_str!("../../config/agents/delivery-agent.yaml"),
+        "agents/orchestrator.yaml",
+        include_str!("../../config/agents/orchestrator.yaml"),
     ),
     (
-        "agents/code-agent.yaml",
-        include_str!("../../config/agents/code-agent.yaml"),
+        "agents/researcher.yaml",
+        include_str!("../../config/agents/researcher.yaml"),
     ),
     (
-        "agents/review-agent.yaml",
-        include_str!("../../config/agents/review-agent.yaml"),
+        "agents/worker.yaml",
+        include_str!("../../config/agents/worker.yaml"),
+    ),
+    (
+        "agents/reviewer.yaml",
+        include_str!("../../config/agents/reviewer.yaml"),
     ),
 ];
 
@@ -52,6 +56,10 @@ const FILES: &[(&str, &str)] = &[
     (
         "agents/prompts/delivery.md",
         include_str!("../../config/agents/prompts/delivery.md"),
+    ),
+    (
+        "agents/prompts/research.md",
+        include_str!("../../config/agents/prompts/research.md"),
     ),
     (
         "agents/prompts/code-change.md",

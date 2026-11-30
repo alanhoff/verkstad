@@ -6,21 +6,21 @@ use std::fs;
 async fn launches_use_pinned_agent_overrides_and_active_profile_defaults() -> Result<()> {
     let cases = [
         (
-            "delivery-agent",
+            "orchestrator",
             "codex",
             "    model: agent-model\n    reasoning: null\n",
             "agent-model",
             ["-c", "model_reasoning_effort=\"low\""],
         ),
         (
-            "review-agent",
+            "reviewer",
             "codex",
             "    reasoning: high\n",
             "profile-model",
             ["-c", "model_reasoning_effort=\"high\""],
         ),
         (
-            "code-agent",
+            "worker",
             "claude",
             "    model: agent-model\n    reasoning: high\n",
             "agent-model",

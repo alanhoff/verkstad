@@ -1,0 +1,6 @@
+id: researcher
+description: Investigate the issue and repository; report findings, sources, and open questions.
+profile: codex
+instructions_file: ./prompts/research.md
+skills: [./skills/github-delivery, ./skills/linear-issue, ./skills/independent-review]
+mcp_servers: [verkstad, linear, github]
